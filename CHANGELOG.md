@@ -2,6 +2,7 @@
 
   * Add `SdpApi::set_stream_id` to move an existing media into another MediaStream, on new SSRCs
   * Match an answer's payload types to the local parameters of the same PT, so two formats of one codec (e.g. two Opus) keep their PTs
+  * Read TWCC deltas after a run of large deltas from the right offset #1144
   * Skip zero-length TWCC run chunks instead of panicking #1143
 
 # 0.25.0
