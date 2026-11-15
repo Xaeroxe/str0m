@@ -10,6 +10,7 @@
   * Read TWCC deltas after a run of large deltas from the right offset #1144
   * Skip zero-length TWCC run chunks instead of panicking #1143
   * Limit TWCC feedback reports to 65535 packets #1151
+  * Resend a NACKed packet at most once per round trip #1134
 
 # 0.25.0
 
