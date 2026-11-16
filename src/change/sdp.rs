@@ -372,6 +372,12 @@ impl<'a> SdpApi<'a> {
     /// video of one stream, so this regroups which media are played in sync, without stopping the
     /// media or adding a new m-line.
     ///
+    /// The media is sent on new SSRCs from now on, which the offer declares: a receiver groups
+    /// what it synchronizes by the receive streams it creates for SSRCs, and creates one only for
+    /// an SSRC it has not had. Packets written before the remote peer has the offer reach it on
+    /// SSRCs it does not know. Settings made on the media's [`StreamTx`][crate::rtp::StreamTx]
+    /// (such as its RTX cache) are not carried to the new one.
+    ///
     /// The id is filtered to RFC 8830's token characters and truncated to 64, as
     /// [`SdpApi::add_media()`] does. If the media doesn't exist, or already has this stream id,
     /// [`SdpApi::apply()`] will not require a negotiation.

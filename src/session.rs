@@ -1496,7 +1496,13 @@ impl Session {
         media.set_red_send(enabled)
     }
 
-    /// Declares the media with a new MediaStream id, keeping its track id; whether it changed.
+    /// Declares the media with a new MediaStream id, keeping its track id, and sends it on new
+    /// SSRCs; whether it changed.
+    ///
+    /// A receiver groups the streams it synchronizes when it creates a receive stream for an
+    /// SSRC (libwebrtc does), so the same SSRC declared in another MediaStream would stay
+    /// synchronized with its old one. New SSRCs give the receiver a new receive stream in the
+    /// new group.
     pub fn set_stream_id(&mut self, mid: Mid, stream_id: String) -> bool {
         let Some(media) = self.media_by_mid_mut(mid) else {
             return false;
@@ -1509,6 +1515,39 @@ impl Session {
             stream_id,
             track_id,
         });
+        let size = if media.kind().is_audio() {
+            self.send_buffer_audio
+        } else {
+            self.send_buffer_video
+        };
+        let old: Vec<(Ssrc, Option<Ssrc>, MidRid)> = self
+            .streams
+            .streams_tx_by_mid(mid)
+            .map(|s| (s.ssrc(), s.rtx(), MidRid(s.mid(), s.rid())))
+            .collect();
+        // Every new SSRC is chosen while the old ones are still declared, so none is reused.
+        let new: Vec<(Ssrc, Option<Ssrc>, MidRid)> = old
+            .iter()
+            .map(|(_, rtx, midrid)| match rtx {
+                Some(_) => {
+                    let (ssrc, rtx) = self.streams.new_ssrc_pair();
+                    (ssrc, Some(rtx), *midrid)
+                }
+                None => (self.streams.new_ssrc(), None, *midrid),
+            })
+            .collect();
+        for (ssrc, _, _) in old {
+            self.streams.remove_stream_tx(ssrc);
+        }
+        for (ssrc, rtx, midrid) in new {
+            self.streams
+                .declare_stream_tx(ssrc, rtx, midrid)
+                .set_rtx_cache(
+                    size,
+                    crate::streams::DEFAULT_RTX_CACHE_DURATION,
+                    crate::streams::DEFAULT_RTX_RATIO_CAP,
+                );
+        }
         true
     }
 

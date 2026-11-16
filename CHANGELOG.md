@@ -1,6 +1,6 @@
 # Unreleased
 
-  * Add `SdpApi::set_stream_id` to move an existing media into another MediaStream
+  * Add `SdpApi::set_stream_id` to move an existing media into another MediaStream, on new SSRCs
 
 # 0.25.0
 
