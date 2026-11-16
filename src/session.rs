@@ -1496,6 +1496,22 @@ impl Session {
         media.set_red_send(enabled)
     }
 
+    /// Declares the media with a new MediaStream id, keeping its track id; whether it changed.
+    pub fn set_stream_id(&mut self, mid: Mid, stream_id: String) -> bool {
+        let Some(media) = self.media_by_mid_mut(mid) else {
+            return false;
+        };
+        if media.msid().stream_id == stream_id {
+            return false;
+        }
+        let track_id = media.msid().track_id.clone();
+        media.set_msid(crate::sdp::Msid {
+            stream_id,
+            track_id,
+        });
+        true
+    }
+
     pub fn set_direction(&mut self, mid: Mid, direction: Direction) -> bool {
         let Some(media) = self.media_by_mid_mut(mid) else {
             return false;

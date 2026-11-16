@@ -1,5 +1,7 @@
 # Unreleased
 
+  * Add `SdpApi::set_stream_id` to move an existing media into another MediaStream
+
 # 0.25.0
 
   * Reject SDP with conflicting RTX apt values instead of panicking #1113

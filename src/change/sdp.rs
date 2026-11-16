@@ -299,21 +299,6 @@ impl<'a> SdpApi<'a> {
     ) -> Mid {
         let mid = self.new_mid();
 
-        // https://www.rfc-editor.org/rfc/rfc8830
-        // msid-id = 1*64token-char
-        fn is_token_char(c: &char) -> bool {
-            // token-char = %x21 / %x23-27 / %x2A-2B / %x2D-2E / %x30-39
-            // / %x41-5A / %x5E-7E
-            let u = *c as u32;
-            u == 0x21
-                || (0x23..=0x27).contains(&u)
-                || (0x2a..=0x2b).contains(&u)
-                || (0x2d..=0x2e).contains(&u)
-                || (0x30..=0x39).contains(&u)
-                || (0x41..=0x5a).contains(&u)
-                || (0x5e..0x7e).contains(&u)
-        }
-
         let stream_id = if let Some(stream_id) = stream_id {
             stream_id.chars().filter(is_token_char).take(64).collect()
         } else {
@@ -377,6 +362,25 @@ impl<'a> SdpApi<'a> {
 
         if changed {
             self.changes.0.push(Change::Direction(mid, dir));
+        }
+    }
+
+    /// Change the MediaStream id an existing media is declared with (its `a=msid` stream id).
+    ///
+    /// The next generated offer declares the media with `stream_id`, keeping its track id, so the
+    /// remote peer moves the media's track into that stream. A receiver synchronizes audio and
+    /// video of one stream, so this regroups which media are played in sync, without stopping the
+    /// media or adding a new m-line.
+    ///
+    /// The id is filtered to RFC 8830's token characters and truncated to 64, as
+    /// [`SdpApi::add_media()`] does. If the media doesn't exist, or already has this stream id,
+    /// [`SdpApi::apply()`] will not require a negotiation.
+    pub fn set_stream_id(&mut self, mid: Mid, stream_id: &str) {
+        let stream_id: String = stream_id.chars().filter(is_token_char).take(64).collect();
+        let changed = self.rtc.session.set_stream_id(mid, stream_id);
+
+        if changed {
+            self.changes.0.push(Change::StreamId);
         }
     }
 
@@ -601,6 +605,7 @@ pub(crate) enum Change {
     AddApp(Mid),
     AddChannel((ChannelId, ChannelConfig)),
     Direction(Mid, Direction),
+    StreamId,
     IceRestart(IceCreds, bool),
 }
 
@@ -636,6 +641,21 @@ impl DerefMut for Changes {
     }
 }
 
+// https://www.rfc-editor.org/rfc/rfc8830
+// msid-id = 1*64token-char
+fn is_token_char(c: &char) -> bool {
+    // token-char = %x21 / %x23-27 / %x2A-2B / %x2D-2E / %x30-39
+    // / %x41-5A / %x5E-7E
+    let u = *c as u32;
+    u == 0x21
+        || (0x23..=0x27).contains(&u)
+        || (0x2a..=0x2b).contains(&u)
+        || (0x2d..=0x2e).contains(&u)
+        || (0x30..=0x39).contains(&u)
+        || (0x41..=0x5a).contains(&u)
+        || (0x5e..0x7e).contains(&u)
+}
+
 fn requires_negotiation(c: &Change) -> bool {
     match c {
         Change::IceRestart(_, _) => true,
@@ -643,6 +663,7 @@ fn requires_negotiation(c: &Change) -> bool {
         Change::AddApp(_) => true,
         Change::AddChannel(_) => false,
         Change::Direction(_, _) => true,
+        Change::StreamId => true,
     }
 }
 
@@ -1251,6 +1272,15 @@ fn update_media(
         return;
     }
 
+    // A media the other side created takes the MediaStream it declares now, which an offer may
+    // change (`SdpApi::set_stream_id`), as it took the one declared when it was created
+    // (`Media::from_remote_media_line`), "no MediaStream" excepted.
+    if media.remote_created() {
+        if let Some(msid) = m.msid().filter(|m| !sdp::is_no_stream(&m.stream_id)) {
+            media.set_msid(msid.clone());
+        }
+    }
+
     // Direction changes
     //
     // All changes come from the other side, either via an incoming OFFER
@@ -1665,7 +1695,10 @@ impl Changes {
         self.0.iter().any(|c| match c {
             Change::AddMedia(v) => v.mid == mid,
             Change::AddApp(v) => *v == mid,
-            Change::AddChannel(_) | Change::Direction(_, _) | Change::IceRestart(_, _) => false,
+            Change::AddChannel(_)
+            | Change::Direction(_, _)
+            | Change::StreamId
+            | Change::IceRestart(_, _) => false,
         })
     }
 
