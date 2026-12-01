@@ -11,6 +11,7 @@
   * Skip zero-length TWCC run chunks instead of panicking #1143
   * Limit TWCC feedback reports to 65535 packets #1151
   * Resend a NACKed packet at most once per round trip #1134
+  * Speed up NACK processing for large retransmission queues #1195
 
 # 0.25.0
 
