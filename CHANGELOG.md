@@ -1,5 +1,7 @@
 # Unreleased
 
+  * Draw ICE credentials, STUN ids and SSRCs from the provider random source #1207
+  * Require a random source when the `fastrand` fallback is disabled (breaking) #1207
   * Add `SdpApi::set_stream_id` to move an existing media into another MediaStream, on new SSRCs
   * Match an answer's payload types to the local parameters of the same PT, so two formats of one codec (e.g. two Opus) keep their PTs
   * Cap TWCC feedback runs at 8191 packets, longer runs were sent as zero-length runs #1150

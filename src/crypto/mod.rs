@@ -61,3 +61,6 @@ mod finger;
 pub use finger::Fingerprint;
 
 pub use str0m_proto::crypto::{CryptoError, DtlsError};
+
+mod random;
+pub(crate) use random::install as install_random;

@@ -45,6 +45,11 @@ pub struct CryptoProvider {
     /// DTLS provider for creating DTLS instances.
     pub dtls_provider: &'static dyn DtlsProvider,
     /// Cryptographically secure random source.
+    ///
+    /// str0m's random values other than SCTP's (ICE credentials, STUN transaction ids, ICE tie
+    /// breakers, SSRCs and other ids) come from the first configured source, installed when the
+    /// first `Rtc` is built. Without one they fall back to fastrand if str0m's `fastrand` feature
+    /// is enabled, and panic otherwise. If the source fails during a draw, that draw panics.
     pub secure_random: Option<&'static dyn SecureRandom>,
 }
 
