@@ -426,6 +426,8 @@ impl Streams {
         }
     }
 
+    /// Returns whether a send stream's sender report was due, whether or not it had an RTP time
+    /// to make one with.
     pub(crate) fn handle_timeout(
         &mut self,
         now: Instant,
@@ -434,7 +436,7 @@ impl Streams {
         medias: &[Media],
         config: StreamTimeoutConfig<'_>,
         feedback: &mut VecDeque<Rtcp>,
-    ) {
+    ) -> bool {
         let StreamTimeoutConfig { codecs, intervals } = config;
 
         self.mids_to_report.clear(); // Clear for checking StreamRx.
@@ -488,6 +490,8 @@ impl Streams {
                 .retain(|_, l| now - l.last_used <= RX_LOOKUP_EXPIRY);
             self.last_rx_lookup_cleanup = now;
         }
+
+        !self.mids_to_report.is_empty()
     }
 
     pub(crate) fn poll_keyframe_request(&mut self) -> Option<KeyframeRequest> {

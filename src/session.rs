@@ -291,7 +291,7 @@ impl Session {
 
         let do_nack = now >= self.nack_at().unwrap_or(not_happening());
 
-        self.streams.handle_timeout(
+        let sender_reports_due = self.streams.handle_timeout(
             now,
             sender_ssrc,
             do_nack,
@@ -305,13 +305,15 @@ impl Session {
 
         // Flush any pending RRTRs as a DLRR alongside the Sender Report compound packet.
         // We piggyback on the SR cadence so the DLRR doesn't generate extra standalone
-        // RTCP traffic that could perturb bandwidth estimation.
+        // RTCP traffic that could perturb bandwidth estimation. The cadence counts a report
+        // due from a stream with no RTP time to send one with, which goes out without its SR.
         // Consume at most 50 entries per report; the rest remain for subsequent SRs.
         if !self.pending_rrtrs.is_empty()
-            && self
-                .feedback_tx
-                .iter()
-                .any(|r| matches!(r, Rtcp::SenderReport(_)))
+            && (sender_reports_due
+                || self
+                    .feedback_tx
+                    .iter()
+                    .any(|r| matches!(r, Rtcp::SenderReport(_))))
         {
             let n = self.pending_rrtrs.len().min(MAX_DLRR_PER_REPORT);
             let items: Vec<DlrrItem> = self

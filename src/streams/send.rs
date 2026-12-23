@@ -148,8 +148,11 @@ pub struct StreamTx {
     /// Determines retransmitted bytes ratio value to clear queued resends.
     rtx_ratio_cap: Option<f32>,
 
-    /// Last time we produced a SR.
+    /// Last time a sender report was due, whether or not there was an RTP time to send one.
     last_sender_report: Instant,
+
+    /// Whether a sender report has gone out since the RTP time was last reset.
+    reported_rtp_time: bool,
 
     /// If we have a pending incoming keyframe request.
     pending_request_keyframe: Option<KeyframeRequestKind>,
@@ -382,6 +385,7 @@ impl StreamTx {
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             last_sender_report: already_happened(),
+            reported_rtp_time: false,
             pending_request_keyframe: None,
             pending_request_remb: None,
             stats: StreamTxStats::new(enable_stats),
@@ -1004,7 +1008,17 @@ impl StreamTx {
             // First handle_timeout sets the kind. No sender report until then.
             return not_happening();
         }
-        self.last_sender_report + intervals.for_audio(self.is_audio())
+        let regular = self.last_sender_report + intervals.for_audio(self.is_audio());
+        // A receiver cannot synchronize this stream with the others of its MediaStream until a
+        // sender report pairs its RTP time with a wallclock, so the first goes out as soon as
+        // there is an RTP time to report rather than an interval later.
+        if !self.reported_rtp_time
+            && self.clock_rate.is_some()
+            && let Some((_, wallclock)) = self.rtp_and_wallclock
+        {
+            return regular.min(wallclock);
+        }
+        regular
     }
 
     pub(crate) fn poll_keyframe_request(&mut self) -> Option<KeyframeRequestKind> {
@@ -1085,24 +1099,33 @@ impl StreamTx {
     }
 
     pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
-        let sr = self.create_sender_report(now);
+        // Update timestamp to move time when next is created.
+        self.last_sender_report = now;
 
-        trace!("Created feedback SR: {:?}", sr);
-        feedback.push_back(Rtcp::SenderReport(sr));
+        // A report pairing `now` with a made-up RTP time would have receivers synchronize this
+        // stream with its others by that pairing until it ages out of their estimate (libwebrtc
+        // fits a line through the last 20 reports), so none goes out before there is an RTP
+        // time: before anything is written, before the first packet sent gives the clock rate,
+        // or while the last write's wallclock is still to come (RFC 3550 6.4: a participant that
+        // has sent no data sends receiver reports only, which here are the receive streams').
+        if let Some(sr) = self.create_sender_report(now) {
+            trace!("Created feedback SR: {:?}", sr);
+            feedback.push_back(Rtcp::SenderReport(sr));
+            self.reported_rtp_time = true;
+        } else {
+            trace!("No SR: no RTP time to report");
+        }
 
         if let Some(ds) = self.create_sdes() {
             feedback.push_back(Rtcp::SourceDescription(ds));
         }
-
-        // Update timestamp to move time when next is created.
-        self.last_sender_report = now;
     }
 
-    fn create_sender_report(&self, now: Instant) -> SenderReport {
-        SenderReport {
-            sender_info: self.sender_info(now),
+    fn create_sender_report(&self, now: Instant) -> Option<SenderReport> {
+        Some(SenderReport {
+            sender_info: self.sender_info(now)?,
             reports: ReportList::new(),
-        }
+        })
     }
 
     fn create_sdes(&self) -> Option<Descriptions> {
@@ -1122,16 +1145,17 @@ impl StreamTx {
         Some(d)
     }
 
-    fn sender_info(&self, now: Instant) -> SenderInfo {
-        let rtp_time = self.current_rtp_time(now).unwrap_or(MediaTime::ZERO);
-
-        SenderInfo {
+    /// What a sender report says now: `None` while there is no RTP time for `now`: before
+    /// anything is written, before the first packet sent gives the clock rate, or while the last
+    /// write's wallclock is still to come.
+    fn sender_info(&self, now: Instant) -> Option<SenderInfo> {
+        Some(SenderInfo {
             ssrc: self.ssrc,
             ntp_time: now.to_system_time(),
-            rtp_time,
+            rtp_time: self.current_rtp_time(now)?,
             sender_packet_count: self.stats.packets as u32,
             sender_octet_count: self.stats.bytes as u32,
-        }
+        })
     }
 
     fn current_rtp_time(&self, now: Instant) -> Option<MediaTime> {
@@ -1344,6 +1368,7 @@ impl StreamTx {
         self.last_used = already_happened();
         self.rtp_and_wallclock = None;
         self.last_sender_report = already_happened();
+        self.reported_rtp_time = false;
 
         // Reset blank packet's SSRC
         self.blank_packet.header.ssrc = new_ssrc;
@@ -1594,5 +1619,93 @@ mod test {
             }),
             now + Duration::from_millis(750)
         );
+    }
+
+    fn audio_stream() -> StreamTx {
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        stream.kind = Some(MediaKind::Audio);
+        stream.clock_rate = Some(Frequency::FORTY_EIGHT_KHZ);
+        stream.cname = Some("cname".into());
+        stream
+    }
+
+    fn intervals() -> RtcpReportIntervals {
+        RtcpReportIntervals {
+            audio: Duration::from_secs(5),
+            video: Duration::from_secs(1),
+        }
+    }
+
+    /// The RTP time of the sender report a due report makes, if it makes one.
+    fn report(stream: &mut StreamTx, now: Instant) -> Option<u64> {
+        assert!(stream.need_sr(now, intervals()), "a report due at {now:?}");
+        let mut feedback = VecDeque::new();
+        stream.create_sr_and_update(now, &mut feedback);
+        feedback.iter().find_map(|r| match r {
+            Rtcp::SenderReport(sr) => Some(
+                sr.sender_info
+                    .rtp_time
+                    .rebase(Frequency::FORTY_EIGHT_KHZ)
+                    .numer(),
+            ),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn no_sender_report_before_anything_is_written() {
+        let now = Instant::now();
+        let mut stream = audio_stream();
+
+        // Reports keep their interval, but none pairs a time with an RTP time it does not have.
+        assert_eq!(report(&mut stream, now), None);
+        assert!(!stream.need_sr(now + Duration::from_millis(4_999), intervals()));
+        let then = now + Duration::from_secs(5);
+        assert_eq!(report(&mut stream, then), None);
+
+        // The first write is reported at once rather than an interval later.
+        let written = then + Duration::from_secs(1);
+        stream.rtp_and_wallclock = Some((48_000, written));
+        assert!(!stream.need_sr(written - Duration::from_millis(1), intervals()));
+        let reported = written + Duration::from_millis(500);
+        assert_eq!(report(&mut stream, reported), Some(72_000));
+
+        // And then at the interval again.
+        assert!(!stream.need_sr(reported + Duration::from_millis(4_999), intervals()));
+        assert_eq!(
+            report(&mut stream, reported + Duration::from_secs(5)),
+            Some(312_000)
+        );
+    }
+
+    #[test]
+    fn no_sender_report_before_the_clock_rate_is_known() {
+        let now = Instant::now();
+        let mut stream = audio_stream();
+        stream.clock_rate = None;
+        stream.rtp_and_wallclock = Some((48_000, now));
+
+        // Written but not yet sent, so the RTP time's rate is still to be learned.
+        assert_eq!(report(&mut stream, now), None);
+        assert!(!stream.need_sr(now + Duration::from_secs(1), intervals()));
+
+        // Sending the first packet teaches the rate, and the report follows at once.
+        stream.clock_rate = Some(Frequency::FORTY_EIGHT_KHZ);
+        assert_eq!(
+            report(&mut stream, now + Duration::from_secs(1)),
+            Some(96_000)
+        );
+    }
+
+    #[test]
+    fn no_sender_report_for_a_wallclock_still_to_come() {
+        let now = Instant::now();
+        let mut stream = audio_stream();
+        let wallclock = now + Duration::from_secs(1);
+        stream.rtp_and_wallclock = Some((48_000, wallclock));
+
+        assert_eq!(report(&mut stream, now), None);
+        assert!(!stream.need_sr(wallclock - Duration::from_millis(1), intervals()));
+        assert_eq!(report(&mut stream, wallclock), Some(48_000));
     }
 }
