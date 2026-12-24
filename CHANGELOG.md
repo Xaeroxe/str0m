@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Generate each media or ICE identifier with one random fill #1258
   * Draw ICE credentials, STUN ids and SSRCs from the provider random source #1207
   * Require a random source when the `fastrand` fallback is disabled (breaking) #1207
   * Add `SdpApi::set_stream_id` to move an existing media into another MediaStream, on new SSRCs
