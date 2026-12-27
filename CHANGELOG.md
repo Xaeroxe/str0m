@@ -1,6 +1,7 @@
 # Unreleased
 
   * Add `SdpApi::set_stream_id` to move an existing media into another MediaStream, on new SSRCs
+  * Match an answer's payload types to the local parameters of the same PT, so two formats of one codec (e.g. two Opus) keep their PTs
 
 # 0.25.0
 

@@ -537,8 +537,14 @@ impl CodecConfig {
         remote_params: PayloadParams,
         remote_dir: Direction,
     ) -> Option<Pt> {
-        // If we have no matching parameters locally, we can't accept the remote in any way.
-        let our_params = self.match_params(remote_params)?;
+        // The local parameters of the remote's PT, where they are of its codec: an answer's PTs
+        // are those of our offer, so its PT names which of several alike parameters it accepted.
+        // Otherwise the closest match, and if we have none, we can't accept the remote in any way.
+        let our_params = self
+            .params
+            .iter()
+            .find(|p| p.pt == remote_params.pt && p.match_score(&remote_params).is_some())
+            .or_else(|| self.match_params(remote_params))?;
 
         if remote_dir.sdp_is_receiving() {
             // The remote is talking about its own receive requirements. The PTs are not suggestions.

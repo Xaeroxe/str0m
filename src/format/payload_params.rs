@@ -642,16 +642,14 @@ impl PayloadParams {
     ) {
         let Some((first, _)) = remote_pts
             .iter()
-            // One unrestricted AMR-WB payload can match several local mode sets.
-            // Leave the other alternatives unlocked once its PT has been claimed.
-            .filter(|p| {
-                self.spec.codec != Codec::AmrWb
-                    || self.locked
-                    || local_is_controlling
-                    || !claimed.is_claimed(p.pt)
-            })
+            // One remote payload can match several local parameters (an unrestricted AMR-WB
+            // payload several mode sets, an Opus payload several formats). Leave the other
+            // alternatives unlocked once its PT has been claimed.
+            .filter(|p| self.locked || local_is_controlling || !claimed.is_claimed(p.pt))
             .filter_map(|p| self.match_score(p).map(|s| (p, s)))
-            .max_by_key(|(_, s)| *s)
+            // Our own PT first: of several alike local parameters, the remote's entry with our
+            // PT is the one that answers this one.
+            .max_by_key(|(p, s)| (p.pt == self.pt, *s))
         else {
             return;
         };
