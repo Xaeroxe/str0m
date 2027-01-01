@@ -727,8 +727,14 @@ impl Session {
             raw_packets.push_back(Box::new(RawPacket::RtpRx(header.clone(), data.to_vec())));
         }
 
-        // Mark as received for TWCC purposes
-        if let Some(transport_cc) = header.ext_vals.transport_cc {
+        // Mark as received for TWCC purposes. Only a feedback report drains the register, so
+        // nothing is recorded while no feedback is sent: a peer sending the header extension
+        // without agreeing to feedback would otherwise grow it with every packet.
+        let transport_cc = header
+            .ext_vals
+            .transport_cc
+            .filter(|_| self.enable_twcc_feedback);
+        if let Some(transport_cc) = transport_cc {
             if let Some(seq) = self.twcc_rx_register.extend_seq(transport_cc) {
                 self.twcc_rx_register.update_seq(seq, now);
             }
