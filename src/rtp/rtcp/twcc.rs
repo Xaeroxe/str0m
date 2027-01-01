@@ -67,10 +67,72 @@ pub struct TwccIter {
     twcc: Twcc,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The steps `TwccIter::skip_below` and `TwccIter::next` have taken on this thread, for
+    /// tests that bound the work of a skip.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl TwccIter {
+    /// Moves past every status below `seq`, leaving the iterator as `next` would have.
+    ///
+    /// A run of packets not received reads no deltas and moves no time base, so it is
+    /// passed in one step rather than status by status: two bytes of a report can claim
+    /// 8191 of them, and a report 65535. Every other status is read with `next`, which
+    /// the report's own bytes bound, since each received status has a delta of its own
+    /// and a vector chunk holds at most 14 statuses.
+    fn skip_below(&mut self, seq: TwccSeq) {
+        loop {
+            #[cfg(test)]
+            STEPS.with(|n| n.set(n.get() + 1));
+
+            let current = self.base_seq.wrapping_add(self.index as u64);
+            if current == self.last_seq || current >= *seq {
+                return;
+            }
+
+            let Some(chunk) = self.twcc.chunks.front() else {
+                return;
+            };
+
+            match *chunk {
+                PacketChunk::Run(PacketStatus::NotReceived | PacketStatus::Unknown, n) => {
+                    let left_in_chunk = n as u64 - self.index as u64;
+                    let step = left_in_chunk
+                        .min(*seq - current)
+                        .min(self.last_seq.wrapping_sub(current));
+
+                    if step == left_in_chunk {
+                        self.twcc.chunks.pop_front();
+                        self.base_seq = current.wrapping_add(step);
+                        self.index = 0;
+                    } else {
+                        self.index += step as usize;
+                    }
+                }
+                PacketChunk::Run(
+                    PacketStatus::ReceivedSmallDelta | PacketStatus::ReceivedLargeOrNegativeDelta,
+                    _,
+                )
+                | PacketChunk::VectorSingle(..)
+                | PacketChunk::VectorDouble(..) => {
+                    if self.next().is_none() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Iterator for TwccIter {
     type Item = (TwccSeq, PacketStatus, Option<Instant>);
 
     fn next(&mut self) -> Option<Self::Item> {
+        #[cfg(test)]
+        STEPS.with(|n| n.set(n.get() + 1));
+
         let seq: TwccSeq = self.base_seq.wrapping_add(self.index as u64).into();
 
         if *seq == self.last_seq {
@@ -1248,9 +1310,8 @@ impl TwccSendRegister {
         let time_zero = self.time_zero.unwrap();
         let head_seq = self.queue.front().map(|r| r.seq())?;
 
-        let mut iter = twcc
-            .into_iter(time_zero, self.last_registered)
-            .skip_while(|(seq, _, _)| seq < &head_seq);
+        let mut iter = twcc.into_iter(time_zero, self.last_registered);
+        iter.skip_below(head_seq);
         let (first_seq_no, _, first_instant) = iter.next()?;
 
         // The queue is in seq order: find the report's first record by
@@ -2462,6 +2523,142 @@ mod test {
             iter.map(|r| *r.seq()).collect::<Vec<_>>(),
             (990..998).collect::<Vec<_>>()
         );
+    }
+
+    /// A report from sequence number 0 of a run of 8191 packets not received, a vector of
+    /// 7 statuses, `runs` more runs of 8191 not received, and 5 packets received.
+    fn mostly_not_received(runs: usize) -> Twcc {
+        let not_received = PacketChunk::Run(PacketStatus::NotReceived, 8191);
+        let mut chunks = VecDeque::from([
+            not_received,
+            PacketChunk::VectorDouble(0b11_01_00_10_01_00_01_00, 7),
+            PacketChunk::Run(PacketStatus::NotReceived, 0),
+        ]);
+        chunks.extend((0..runs).map(|_| not_received));
+        chunks.push_back(PacketChunk::Run(PacketStatus::ReceivedSmallDelta, 5));
+        Twcc {
+            sender_ssrc: 1.into(),
+            ssrc: 2.into(),
+            base_seq: 0,
+            status_count: (8191 * (1 + runs) + 7 + 5) as u16,
+            reference_time: 35,
+            feedback_count: 0,
+            chunks,
+            delta: [Small(4), Large(-8), Small(1), Small(2)]
+                .into_iter()
+                .chain((0..5).map(|_| Small(10)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn test_twcc_iter_skips_runs_not_received_in_one_step() {
+        let now = Instant::now();
+        let runs = 6;
+        let received_from = 8191 * (1 + runs as u64) + 7;
+        let last = received_from + 5;
+        let heads = [
+            0,
+            1,
+            8190,
+            8191,
+            8193,
+            8197,
+            8198,
+            8199,
+            20000,
+            received_from - 1,
+            received_from,
+            received_from + 3,
+            last - 1,
+            last,
+            last + 1,
+            70000,
+        ];
+        for head in heads {
+            let walked: Vec<_> = mostly_not_received(runs)
+                .into_iter(now, 0.into())
+                .skip_while(|(seq, _, _)| **seq < head)
+                .collect();
+
+            let report = mostly_not_received(runs);
+            let chunks = report.chunks.len();
+            let mut iter = report.into_iter(now, 0.into());
+            STEPS.with(|n| n.set(0));
+            iter.skip_below(head.into());
+            let outside_runs = (8191..8198)
+                .chain(received_from..last)
+                .filter(|seq| *seq < head)
+                .count();
+            // A status outside the runs takes a step of the skip and a read, a run one step,
+            // and the skip ends on a step of its own.
+            let steps = STEPS.with(|n| n.get());
+            assert!(
+                steps <= 2 * outside_runs + chunks + 1,
+                "skipping below {head} took {steps} steps"
+            );
+            let skipped: Vec<_> = iter.collect();
+
+            assert_eq!(skipped, walked, "skipping below {head}");
+        }
+    }
+
+    #[test]
+    fn test_twcc_iter_skip_ends_with_the_report() {
+        let now = Instant::now();
+        let run_past_status_count = |base_seq| Twcc {
+            sender_ssrc: 1.into(),
+            ssrc: 2.into(),
+            base_seq,
+            status_count: 10,
+            reference_time: 35,
+            feedback_count: 0,
+            chunks: [PacketChunk::Run(PacketStatus::NotReceived, 8191)].into(),
+            delta: VecDeque::new(),
+        };
+        // From 0 the report ends below the head; from 65530 its sequence numbers wrap past
+        // 0 and start above it.
+        for (base_seq, head) in [(0, 20), (0, 5), (65530, 3)] {
+            let walked: Vec<_> = run_past_status_count(base_seq)
+                .into_iter(now, 0.into())
+                .skip_while(|(seq, _, _)| **seq < head)
+                .collect();
+
+            let mut iter = run_past_status_count(base_seq).into_iter(now, 0.into());
+            iter.skip_below(head.into());
+            let skipped: Vec<_> = iter.collect();
+
+            assert_eq!(skipped, walked, "skipping below {head} from {base_seq}");
+        }
+    }
+
+    #[test]
+    fn test_twcc_send_register_report_far_below_queue() {
+        let report = mostly_not_received(2);
+        let last = report.status_count as u64;
+        let mut reg = TwccSendRegister::new(25);
+        let mut now = Instant::now();
+        for i in 0..last {
+            reg.register_seq(TwccPacketId::new(i), now, 0);
+            now = now + Duration::from_micros(15);
+        }
+
+        STEPS.with(|n| n.set(0));
+        let records: Vec<_> = reg
+            .apply_report(report, now)
+            .expect("apply_report to return Some(_)")
+            .map(|r| (*r.seq(), r.remote_recv_time().is_some()))
+            .collect();
+
+        let expected: Vec<_> = (last - 25..last)
+            .map(|seq| (seq, seq >= last - 5))
+            .collect();
+        assert_eq!(records, expected);
+        // The skip past the vector's 7 statuses and the 6 chunks, then the 25 statuses from the
+        // head and the read that ends them, where a walk from the report's start reads each
+        // of the 24560 below the head.
+        let steps = STEPS.with(|n| n.get());
+        assert!(steps <= (2 * 7 + 6 + 1) + 25 + 1, "took {steps} steps");
     }
 
     #[test]
