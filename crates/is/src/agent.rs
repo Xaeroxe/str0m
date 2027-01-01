@@ -89,7 +89,8 @@ pub struct IceAgent {
     stun_server_queue: VecDeque<StunRequest>,
 
     /// Remote addresses we have seen traffic appear from. This is used
-    /// to dedupe [`IceAgentEvent::DiscoveredRecv`].
+    /// to dedupe [`IceAgentEvent::DiscoveredRecv`]. Held to the addresses of the remote
+    /// candidates and `max_candidate_pairs` more (`forget_discovered_without_candidate`).
     discovered_recv: HashSet<(Protocol, SocketAddr)>,
 
     /// Currently nominated pair for sending. This is used to evaluate
@@ -270,7 +271,10 @@ pub enum IceAgentEvent {
     /// be more than one of these, and traffic might eventually come in
     /// on any of them.
     ///
-    /// For each ICE restart, the app will only receive unique addresses once.
+    /// For each ICE restart, the app receives each address once while the agent remembers
+    /// it. The agent remembers the addresses of its remote candidates and `max_candidate_pairs`
+    /// more; past that it forgets those no remote candidate has, and an address forgotten is
+    /// reported again when traffic from it is next accepted.
     DiscoveredRecv {
         /// The protocol to use for the socket.
         proto: Protocol,
@@ -802,12 +806,12 @@ impl IceAgent {
                 other.set_discarded(false);
                 idx
             } else {
-                let new_idx = self.remote_candidates.len();
-
-                debug!("Add remote candidate ({new_idx}): {:?}", Pii(&c));
-                self.remote_candidates.push(c);
-
-                new_idx
+                let idx = self.remote_candidate_slot(c);
+                debug!(
+                    "Add remote candidate ({idx}): {:?}",
+                    Pii(&self.remote_candidates[idx])
+                );
+                idx
             }
         };
 
@@ -822,6 +826,109 @@ impl IceAgent {
 
         let remote_idxs = [remote_idx];
         self.form_pairs(&local_idxs, &remote_idxs);
+    }
+
+    /// Where a new remote candidate goes: the slot of one no pair refers to, or a new slot.
+    ///
+    /// An entry no pair refers to that is this same candidate is taken first, so a candidate
+    /// given again once its pairs are pruned (each answer of a peer, whose pairs an ice-lite
+    /// agent prunes after a quiet spell) takes its own place again. An ice-lite agent, which
+    /// sends no checks and keeps a remote candidate only for a request from its address to
+    /// find, otherwise takes any entry no pair refers to, so the entries its peer's requests
+    /// make, each paired as it is made, hold at most one more than there are pairs. A full
+    /// agent keeps every other remote candidate until an ICE restart, because one without a
+    /// pair may be waiting for a local candidate to pair with, such as the one that replaces
+    /// a local candidate invalidated when the network changed. Slots are reused in place, so
+    /// no pair's index moves, and the list empties only at an ICE restart, which
+    /// `evaluate_state` relies on. A discarded entry keeps its meaning (the peer invalidated
+    /// it, so a binding request from it is ignored) and is never reused: the caller, whose
+    /// `invalidate_candidate` alone discards remote candidates, bounds those.
+    fn remote_candidate_slot(&mut self, c: Candidate) -> usize {
+        let mut referenced = vec![false; self.remote_candidates.len()];
+        for pair in &self.candidate_pairs {
+            referenced[pair.remote_idx()] = true;
+        }
+        let mut unreferenced = self
+            .remote_candidates
+            .iter()
+            .enumerate()
+            .filter(|(idx, o)| !referenced[*idx] && !o.discarded());
+        let is_same = |(_, o): &(usize, &Candidate)| {
+            c.addr() == o.addr()
+                && c.base() == o.base()
+                && c.proto() == o.proto()
+                && c.kind() == o.kind()
+                && c.raddr() == o.raddr()
+        };
+        let slot = if self.ice_lite {
+            let same = unreferenced.clone().find(is_same);
+            same.or_else(|| unreferenced.next())
+        } else {
+            unreferenced.find(is_same)
+        }
+        .map(|(idx, _)| idx);
+        match slot {
+            Some(idx) => {
+                self.remote_candidates[idx] = c;
+                idx
+            }
+            None => {
+                self.remote_candidates.push(c);
+                self.remote_candidates.len() - 1
+            }
+        }
+    }
+
+    /// Holds the pairs to `max_candidate_pairs` after a binding request made the pair `made`,
+    /// which stays: a request from each of many source addresses makes a pair for each. An
+    /// ice-lite agent lets go of the pair whose last binding request came longest ago, which
+    /// keeps the path the peer checks on now; a full agent, of the pair of lowest priority, as
+    /// `form_pairs` does. Nomination is evaluated again when a pair went.
+    fn hold_pairs_made_by_requests(&mut self, made: PairId) {
+        let max = self.max_candidate_pairs.unwrap_or(100);
+        let mut any_removed = false;
+        while self.candidate_pairs.len() > max {
+            let mut others = self
+                .candidate_pairs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.id() != made);
+            let gone = if self.ice_lite {
+                others
+                    .min_by_key(|(_, p)| p.remote_binding_request_time())
+                    .map(|(at, _)| at)
+            } else {
+                // The pairs are sorted highest priority first.
+                others.next_back().map(|(at, _)| at)
+            };
+            let Some(at) = gone else {
+                break;
+            };
+            let pair = self.candidate_pairs.remove(at);
+            debug!("Remove overflow pair {:?}", Pii(&pair));
+            any_removed = true;
+        }
+        if any_removed {
+            self.evaluate_nomination();
+        }
+    }
+
+    /// Holds `discovered_recv` to the addresses of the remote candidates and
+    /// `max_candidate_pairs` more: past that, it forgets every address no remote candidate
+    /// has, of candidates whose slots were reused and of requests that made none. An address
+    /// forgotten is reported by [`IceAgentEvent::DiscoveredRecv`] again when traffic from it
+    /// is next accepted.
+    fn forget_discovered_without_candidate(&mut self) {
+        let max = self.max_candidate_pairs.unwrap_or(100);
+        if self.discovered_recv.len() <= self.remote_candidates.len() + max {
+            return;
+        }
+        let candidates = &self.remote_candidates;
+        self.discovered_recv.retain(|(proto, addr)| {
+            candidates
+                .iter()
+                .any(|c| c.proto() == *proto && c.addr() == *addr)
+        });
     }
 
     /// Form pairs given two slices of indexes into the local_candidates and remote_candidates.
@@ -1347,6 +1454,7 @@ impl IceAgent {
                 return;
             }
             self.stats.discovered_recv_count += 1;
+            self.forget_discovered_without_candidate();
         } else if matches!(event, IceAgentEvent::NominatedSend { .. }) {
             self.stats.nomination_send_count += 1;
         }
@@ -1546,9 +1654,7 @@ impl IceAgent {
 
             // This candidate is added to the list of remote candidates.  However,
             // the ICE agent does not pair this candidate with any local candidates.
-            self.remote_candidates.push(c);
-
-            self.remote_candidates.len() - 1
+            self.remote_candidate_slot(c)
         };
 
         let maybe_pair = self
@@ -1583,8 +1689,10 @@ impl IceAgent {
 
             debug!("Created new pair for STUN request: {:?}", Pii(&pair));
 
+            let made = pair.id();
             self.candidate_pairs.push(pair);
             self.candidate_pairs.sort();
+            self.hold_pairs_made_by_requests(made);
         }
 
         let pair = self
@@ -3045,6 +3153,282 @@ mod test {
             agent.handle_timeout(now);
         }
         assert_eq!(nominated_sends(&mut agent), vec![ipv4_4()]);
+    }
+
+    /// A controlled ice-lite agent on `ipv4_1()` that knows its peer's credentials.
+    fn lite_agent() -> (IceAgent, IceCreds) {
+        let mut agent = new_test_agent();
+        agent.set_ice_lite(true);
+        agent.set_controlling(false);
+        agent
+            .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+            .unwrap();
+        let remote_creds = IceCreds::new();
+        agent.set_remote_credentials(remote_creds.clone());
+        (agent, remote_creds)
+    }
+
+    /// A binding request from the peer at `source`, nominating its pair when `use_candidate`,
+    /// and what it gave to send and tell taken away.
+    fn check_from(
+        agent: &mut IceAgent,
+        remote_creds: &IceCreds,
+        now: Instant,
+        source: SocketAddr,
+        prio: u32,
+        use_candidate: bool,
+    ) {
+        let username = format!("{}:{}", agent.local_credentials.ufrag, remote_creds.ufrag);
+        let req =
+            StunMessage::binding_request(&username, TransId::new(), true, 0, prio, use_candidate);
+        let req = serialize_stun_msg(req, &agent.local_credentials.pass);
+        assert!(agent.handle_packet(
+            now,
+            StunPacket {
+                message: StunMessage::parse(&req).unwrap(),
+                source,
+                destination: ipv4_1(),
+                proto: Protocol::Udp,
+            },
+        ));
+        while agent.poll_transmit().is_some() {}
+    }
+
+    /// A check from each of `ports`, a millisecond apart.
+    fn checks_from_ports(
+        agent: &mut IceAgent,
+        remote_creds: &IceCreds,
+        now: &mut Instant,
+        ports: std::ops::Range<u16>,
+    ) {
+        for port in ports {
+            *now += Duration::from_millis(1);
+            let source = SocketAddr::from(([7, 7, 7, 7], port));
+            check_from(agent, remote_creds, *now, source, 2000, false);
+            agent.handle_timeout(*now);
+        }
+    }
+
+    /// Time passing with nothing from the peer, until the agent disconnects or a minute goes.
+    fn silence(agent: &mut IceAgent, now: &mut Instant) -> IceConnectionState {
+        for _ in 0..60 {
+            *now += Duration::from_secs(1);
+            agent.handle_timeout(*now);
+            if agent.state() == IceConnectionState::Disconnected {
+                break;
+            }
+        }
+        agent.state()
+    }
+
+    #[test]
+    fn ice_lite_disconnects_when_its_peer_goes_silent() {
+        for ports in [0, 1000] {
+            let (mut agent, remote_creds) = lite_agent();
+            let mut now = Instant::now();
+            agent.handle_timeout(now);
+            let in_use = ipv4_2();
+            check_from(&mut agent, &remote_creds, now, in_use, 1000, true);
+            agent.handle_timeout(now);
+            assert_eq!(agent.state(), IceConnectionState::Completed);
+            checks_from_ports(&mut agent, &remote_creds, &mut now, 10_000..10_000 + ports);
+            assert_eq!(
+                silence(&mut agent, &mut now),
+                IceConnectionState::Disconnected,
+                "after checks from {ports} other ports"
+            );
+        }
+    }
+
+    #[test]
+    fn ice_lite_restarted_disconnects_when_its_peer_answers_and_never_checks() {
+        let (mut agent, remote_creds) = lite_agent();
+        let mut now = Instant::now();
+        agent.handle_timeout(now);
+        check_from(&mut agent, &remote_creds, now, ipv4_2(), 1000, true);
+        agent.handle_timeout(now);
+        assert_eq!(agent.state(), IceConnectionState::Completed);
+
+        agent.ice_restart(IceCreds::new(), true);
+        let answered = IceCreds::new();
+        agent.set_remote_credentials(answered.clone());
+        let mut candidate = Candidate::host(ipv4_3(), "udp").unwrap();
+        candidate.set_ufrag(&answered.ufrag);
+        agent.add_remote_candidate(candidate);
+        agent.handle_timeout(now);
+        assert_eq!(agent.state(), IceConnectionState::Checking);
+        assert_eq!(
+            silence(&mut agent, &mut now),
+            IceConnectionState::Disconnected
+        );
+    }
+
+    #[test]
+    fn ice_lite_checks_from_thousands_of_ports_stay_bounded() {
+        let (mut agent, remote_creds) = lite_agent();
+        let max = 100;
+        let mut now = Instant::now();
+        agent.handle_timeout(now);
+        // The path in use checks every 50 ms, below the priority of every other port's checks,
+        // so letting pairs go by priority would take it.
+        let in_use = ipv4_2();
+        check_from(&mut agent, &remote_creds, now, in_use, 1000, true);
+        agent.handle_timeout(now);
+        for round in 0..100 {
+            check_from(&mut agent, &remote_creds, now, in_use, 1000, true);
+            agent.handle_timeout(now);
+            let first = 10_000 + 50 * round;
+            checks_from_ports(&mut agent, &remote_creds, &mut now, first..first + 50);
+            assert!(
+                agent.candidate_pairs.len() <= max,
+                "{} pairs after round {round}",
+                agent.candidate_pairs.len()
+            );
+        }
+        while agent.poll_event().is_some() {}
+        // Within 15 s of the first check, so no pair was pruned for its age.
+        assert!(agent.stats.bind_request_recv >= 5000);
+        assert!(
+            agent.remote_candidates.len() <= max + 1,
+            "{} remote candidates",
+            agent.remote_candidates.len()
+        );
+        assert!(
+            agent.discovered_recv.len() <= agent.remote_candidates.len() + max,
+            "{} discovered addresses",
+            agent.discovered_recv.len()
+        );
+        let nominated = agent
+            .nominated_pair()
+            .map(|p| agent.remote_candidates[p.remote_idx()].addr());
+        assert_eq!(
+            nominated,
+            Some(in_use),
+            "the path in use stays nominated, 50 checks from other ports after its last"
+        );
+    }
+
+    #[test]
+    fn ice_lite_the_same_answer_again_takes_its_own_places() {
+        let (mut agent, remote_creds) = lite_agent();
+        let answer: Vec<Candidate> = [ipv4_2(), ipv4_3(), ipv4_4()]
+            .into_iter()
+            .map(|addr| {
+                let mut c = Candidate::host(addr, "udp").unwrap();
+                c.set_ufrag(&remote_creds.ufrag);
+                c
+            })
+            .collect();
+        let mut now = Instant::now();
+        for c in &answer {
+            agent.add_remote_candidate(c.clone());
+        }
+        let first: Vec<SocketAddr> = agent.remote_candidates.iter().map(|c| c.addr()).collect();
+        for round in 0..300 {
+            // The first timeout starts the pairs' quiet spell, the second prunes them.
+            agent.handle_timeout(now);
+            now += Duration::from_secs(20);
+            agent.handle_timeout(now);
+            assert_eq!(
+                agent.candidate_pairs.len(),
+                0,
+                "pairs pruned in round {round}"
+            );
+            // In the other order, so a candidate taking any free place would move.
+            for c in answer.iter().rev() {
+                agent.add_remote_candidate(c.clone());
+            }
+            assert_eq!(agent.candidate_pairs.len(), answer.len());
+        }
+        assert_eq!(agent.remote_candidates.len(), answer.len());
+        let last: Vec<SocketAddr> = agent.remote_candidates.iter().map(|c| c.addr()).collect();
+        assert_eq!(last, first);
+    }
+
+    #[test]
+    fn ice_lite_candidates_that_never_pair_take_each_others_places() {
+        let (mut agent, remote_creds) = lite_agent();
+        // IPv6 candidates, which the agent's one IPv4 candidate pairs with none of, a new one
+        // in each answer.
+        for port in 0..300 {
+            let addr = SocketAddr::new("1001::".parse().unwrap(), 5000 + port);
+            let mut c = Candidate::host(addr, "udp").unwrap();
+            c.set_ufrag(&remote_creds.ufrag);
+            agent.add_remote_candidate(c);
+        }
+        assert_eq!(agent.candidate_pairs.len(), 0);
+        assert_eq!(agent.remote_candidates.len(), 1);
+    }
+
+    #[test]
+    fn a_full_agent_pairs_its_new_local_candidate_with_every_remote_one() {
+        let mut agent = new_test_agent();
+        let old_local = Candidate::host(ipv4_1(), "udp").unwrap();
+        agent.add_local_candidate(old_local.clone()).unwrap();
+        agent.add_remote_candidate(Candidate::host(ipv4_3(), "udp").unwrap());
+        assert_eq!(agent.pair_indexes(), [(0, 0)]);
+
+        // The network changed: the local candidate goes, and its pairs with it.
+        agent.invalidate_candidate(&old_local);
+        assert_eq!(agent.pair_indexes(), []);
+
+        // A remote candidate arrives before the new local one it will pair with.
+        agent.add_remote_candidate(Candidate::host(ipv4_4(), "udp").unwrap());
+        agent
+            .add_local_candidate(Candidate::host(ipv4_2(), "udp").unwrap())
+            .unwrap();
+
+        let mut remotes: Vec<SocketAddr> = agent
+            .candidate_pairs
+            .iter()
+            .map(|p| agent.remote_candidates[p.remote_idx()].addr())
+            .collect();
+        remotes.sort();
+        assert_eq!(remotes, vec![ipv4_3(), ipv4_4()]);
+    }
+
+    #[test]
+    fn a_full_agent_given_a_candidate_again_keeps_it_in_one_place() {
+        let mut agent = new_test_agent();
+        let old_local = Candidate::host(ipv4_1(), "udp").unwrap();
+        agent.add_local_candidate(old_local.clone()).unwrap();
+        agent.add_remote_candidate(Candidate::host(ipv4_3(), "udp").unwrap());
+        agent.invalidate_candidate(&old_local);
+
+        // Its pair gone with the local candidate, the same candidate in the next answer.
+        agent.add_remote_candidate(Candidate::host(ipv4_3(), "udp").unwrap());
+        assert_eq!(agent.remote_candidates.len(), 1);
+    }
+
+    #[test]
+    fn a_full_agent_keeps_the_pair_a_request_just_made() {
+        let mut agent = new_test_agent();
+        agent.set_controlling(false);
+        agent.set_max_candidate_pairs(2);
+        agent
+            .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+            .unwrap();
+        let remote_creds = IceCreds::new();
+        agent.set_remote_credentials(remote_creds.clone());
+        let now = Instant::now();
+        agent.handle_timeout(now);
+        // Each below the last, so the pair each makes is the lowest.
+        for (port, prio) in [(1, 3000), (2, 2000), (3, 1000)] {
+            let source = SocketAddr::from(([7, 7, 7, 7], port));
+            check_from(&mut agent, &remote_creds, now, source, prio, false);
+        }
+        let remotes: Vec<SocketAddr> = agent
+            .candidate_pairs
+            .iter()
+            .map(|p| agent.remote_candidates[p.remote_idx()].addr())
+            .collect();
+        assert_eq!(
+            remotes,
+            vec![
+                SocketAddr::from(([7, 7, 7, 7], 1)),
+                SocketAddr::from(([7, 7, 7, 7], 3))
+            ]
+        );
     }
 
     fn make_serialized_binding_request(
