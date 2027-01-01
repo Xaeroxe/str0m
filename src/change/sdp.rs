@@ -3,6 +3,7 @@
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::slice::Iter;
+use std::time::Instant;
 
 use crate::Rtc;
 use crate::RtcError;
@@ -1387,7 +1388,24 @@ fn update_media(
     }
 
     let infos = m.ssrc_info();
-    let main = infos.iter().filter(|i| i.repairs.is_none());
+    let main: Vec<_> = infos.iter().filter(|i| i.repairs.is_none()).collect();
+    let mid = media.mid();
+
+    // A stream of the mid whose SSRC the description no longer names is superseded: the peer
+    // sends on what it names now. A newly named SSRC takes one over, the one that received last
+    // first, and the rest are removed, so the streams of a mid are those its latest description
+    // names however often the peer changes them. A description that names none leaves the
+    // streams to what the RTP shows.
+    let mut superseded: Vec<(Instant, Ssrc)> = if main.is_empty() {
+        Vec::new()
+    } else {
+        streams
+            .streams_rx_by_mid(mid)
+            .filter(|s| s.rid().is_none() && !main.iter().any(|i| i.ssrc == s.ssrc()))
+            .map(|s| (s.last_used(), s.ssrc()))
+            .collect()
+    };
+    superseded.sort();
 
     for i in main {
         // TODO: If the remote is communicating _BOTH_ rid and a=ssrc this will fail.
@@ -1398,9 +1416,23 @@ fn update_media(
             .map(|r| r.ssrc);
 
         // If remote communicated a main a=ssrc, but no RTX, we will not send nacks.
-        let midrid = MidRid(media.mid(), None);
         let suppress_nack = repair_ssrc.is_none();
+
+        if !streams.has_stream_rx(i.ssrc) {
+            if let Some((_, from)) = superseded.pop() {
+                streams.supersede_stream_rx(from, i.ssrc, repair_ssrc, suppress_nack);
+                media.reset_depayloaders_for_rid(None);
+            } else {
+                streams.make_room_for_stream_rx(mid);
+            }
+        }
+
+        let midrid = MidRid(mid, None);
         streams.expect_stream_rx(i.ssrc, repair_ssrc, midrid, suppress_nack);
+    }
+
+    for (_, ssrc) in superseded {
+        streams.remove_stream_rx(ssrc);
     }
 }
 

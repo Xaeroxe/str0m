@@ -213,6 +213,11 @@ impl StreamRx {
         self.midrid.rid()
     }
 
+    /// When a packet of the stream last came.
+    pub(crate) fn last_used(&self) -> Instant {
+        self.last_used
+    }
+
     /// CNAME as sent by remote peer in a Sdes.
     ///
     /// The value is None until we receive a first report with the value set.
@@ -924,6 +929,13 @@ impl StreamRx {
             return false;
         }
 
+        self.switch_ssrc(ssrc);
+        true
+    }
+
+    /// Moves the stream to `ssrc` even when it is the previous one, as the peer's description
+    /// naming `ssrc` in place of the current one does.
+    pub(crate) fn switch_ssrc(&mut self, ssrc: Ssrc) {
         debug!(
             "Change main SSRC: {} -> {} {:?}",
             self.ssrc, ssrc, self.midrid
@@ -948,8 +960,17 @@ impl StreamRx {
 
         // Note: We don't reset the RTX register here, as the RTX SSRC is managed separately
         // via maybe_reset_rtx() and is not directly tied to the main SSRC change.
+    }
 
-        true
+    /// Sets the repair stream to `rtx`, or to none.
+    pub(crate) fn set_rtx(&mut self, rtx: Option<Ssrc>) {
+        match rtx {
+            Some(rtx) => self.maybe_reset_rtx(rtx),
+            None => {
+                self.rtx = None;
+                self.register_rtx = None;
+            }
+        }
     }
 
     pub(crate) fn maybe_reset_rtx(&mut self, rtx: Ssrc) {

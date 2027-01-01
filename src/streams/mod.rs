@@ -164,6 +164,11 @@ const RX_LOOKUP_CLEANUP_INTERVAL: Duration = Duration::from_millis(10_000);
 /// How old an RxLookup entry may be.
 const RX_LOOKUP_EXPIRY: Duration = Duration::from_millis(30_000);
 
+/// The most receive streams one mid holds that a peer's RTP packets or SDP can make: one for
+/// each simulcast layer it receives, with room to spare. A new one past it takes the place of
+/// the one that received last longest ago.
+pub(crate) const MAX_RX_STREAMS_PER_MID: usize = 16;
+
 #[derive(Debug)]
 struct RxLookup {
     mid: Mid,
@@ -267,6 +272,7 @@ impl Streams {
         payload: PayloadParams,
     ) {
         let maybe_stream = self.stream_rx_by_midrid(midrid);
+        let had_stream = maybe_stream.is_some();
 
         if let Some(stream) = maybe_stream {
             let ssrc_from = stream.ssrc();
@@ -277,11 +283,16 @@ impl Streams {
                 // We got a change in main SSRC for this stream.
                 let did_change = self.change_stream_rx_ssrc(ssrc_from, ssrc_main);
 
+                // A stray packet of the stream's previous SSRC, arriving after the change,
+                // is dropped: the stream stays on its current SSRC, and no second stream is
+                // made for the mid/rid.
+                if !did_change {
+                    return;
+                }
+
                 // When the SSRC changes, any payload type on this RID can start with
                 // a new sequence number. Reset all depayloaders for the RID.
-                if did_change {
-                    media.reset_depayloaders_for_rid(midrid.rid());
-                }
+                media.reset_depayloaders_for_rid(midrid.rid());
             }
 
             // Handle changes in RTX
@@ -295,8 +306,24 @@ impl Streams {
         // If we don't have an RTX PT configured, we don't want NACK.
         let suppress_nack = payload.resend.is_none();
 
+        if !had_stream {
+            self.make_room_for_stream_rx(midrid.mid());
+        }
+
         // If stream already exists, this might only "fill in" the RTX.
         self.expect_stream_rx(ssrc_main, rtx, midrid, suppress_nack);
+    }
+
+    /// Removes the receive stream of `mid` that received last longest ago when `mid` has
+    /// [`MAX_RX_STREAMS_PER_MID`], so that one made next for what the peer sends now has a place.
+    pub(crate) fn make_room_for_stream_rx(&mut self, mid: Mid) {
+        let of_mid = self.streams_rx.values().filter(|s| s.mid() == mid);
+        if of_mid.clone().count() < MAX_RX_STREAMS_PER_MID {
+            return;
+        }
+        if let Some(oldest) = of_mid.min_by_key(|s| s.last_used()).map(|s| s.ssrc()) {
+            self.remove_stream_rx(oldest);
+        }
     }
 
     pub fn expect_stream_rx(
@@ -738,6 +765,28 @@ impl Streams {
         }
 
         did_change
+    }
+
+    /// Moves the receive stream of `ssrc_from` to `ssrc_to`, which the peer's description names
+    /// in its place, even when `ssrc_to` is the stream's previous SSRC, with the repair stream
+    /// and NACK the description gives `ssrc_to`. `ssrc_from` becomes the previous one, so a packet
+    /// of it still in flight is dropped rather than taking the stream back.
+    pub(crate) fn supersede_stream_rx(
+        &mut self,
+        ssrc_from: Ssrc,
+        ssrc_to: Ssrc,
+        rtx: Option<Ssrc>,
+        suppress_nack: bool,
+    ) {
+        let Some(mut stream) = self.streams_rx.remove(&ssrc_from) else {
+            return;
+        };
+        stream.switch_ssrc(ssrc_to);
+        stream.set_rtx(rtx);
+        stream.suppress_nack(suppress_nack);
+        self.streams_rx.insert(ssrc_to, stream);
+        self.rx_lookup
+            .retain(|k, l| *k != ssrc_from && l.main != ssrc_from);
     }
 
     fn change_stream_rx_rtx(&mut self, rtx_from: Ssrc, rtx_to: Ssrc) {
