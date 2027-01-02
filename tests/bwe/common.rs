@@ -80,6 +80,15 @@ pub struct BweTestContext {
 
 type ProbeCheck = Arc<dyn Fn(usize, &ProbeClusterConfig) -> bool>;
 
+/// A `Check` step's estimate, recorded by `run_plan_recording` rather than judged.
+#[derive(Debug, Clone, Copy)]
+pub struct Checked {
+    /// The step's number in its plan, counted from 1.
+    pub step: usize,
+    pub estimate: Bitrate,
+    pub at_least: Bitrate,
+}
+
 #[derive(Clone)]
 pub enum Step {
     /// Network conditions
@@ -154,6 +163,30 @@ impl BweTestContext {
         r: &mut TestRtc,
         plan: &[Step],
     ) -> Result<(), RtcError> {
+        self.run_steps(l, r, plan, None)
+    }
+
+    /// Runs `plan` as `run_plan` does, but records each `Check` step's estimate rather than
+    /// judging it, for a test that judges several runs together.
+    pub fn run_plan_recording(
+        &mut self,
+        l: &mut TestRtc,
+        r: &mut TestRtc,
+        plan: &[Step],
+    ) -> Result<Vec<Checked>, RtcError> {
+        let mut checked = Vec::new();
+        self.run_steps(l, r, plan, Some(&mut checked))?;
+        Ok(checked)
+    }
+
+    /// Runs `plan`, judging each `Check` step, or, given `checked`, recording it there.
+    fn run_steps(
+        &mut self,
+        l: &mut TestRtc,
+        r: &mut TestRtc,
+        plan: &[Step],
+        mut checked: Option<&mut Vec<Checked>>,
+    ) -> Result<(), RtcError> {
         let total = plan.len();
 
         let mut event_offset = 0;
@@ -200,6 +233,15 @@ impl BweTestContext {
                         estimate,
                         *at_least
                     );
+
+                    if let Some(checked) = checked.as_mut() {
+                        checked.push(Checked {
+                            step: no + 1,
+                            estimate,
+                            at_least: *at_least,
+                        });
+                        continue;
+                    }
 
                     let is_ok = estimate >= *at_least;
 

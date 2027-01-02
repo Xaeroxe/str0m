@@ -5,7 +5,7 @@ use std::time::Duration;
 use netem::{Bitrate, NetemConfig};
 use str0m::RtcError;
 
-use crate::common::{BweTestContext, Step, connect_with_bwe};
+use crate::common::{BweTestContext, Checked, Step, connect_with_bwe};
 use crate::common::{init_crypto_default, init_log};
 
 // Test bitrate layers
@@ -59,15 +59,54 @@ pub const RAMP_UP_SINGLE: &[Step] = &[
         at_least: Bitrate::kbps(1_500),
     },
 ];
+
+/// The seeds the cellular plan runs with, taken in order. The burst loss decides where one seed's
+/// estimate lands, and a single seed's estimate moves with any change of feedback timing, so each
+/// check judges the median of these seeds' estimates.
+const CELLULAR_SEEDS: [u64; 5] = [42, 1, 2, 3, 4];
+
 #[test]
 pub fn bwe_cellular() -> Result<(), RtcError> {
     init_log();
     init_crypto_default();
 
+    // Each seed's run is independent, so they run side by side.
+    let runs = std::thread::scope(|scope| {
+        let runs: Vec<_> = CELLULAR_SEEDS
+            .map(|seed| scope.spawn(move || cellular_run(seed)))
+            .into_iter()
+            .collect();
+        runs.into_iter()
+            .map(|run| run.join().expect("a cellular run not to panic"))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+
+    let checks = runs[0].len();
+    assert!(checks > 0, "the plan has checks");
+    assert!(runs.iter().all(|run| run.len() == checks));
+    for (index, check) in runs[0].iter().enumerate() {
+        let mut estimates: Vec<Bitrate> = runs.iter().map(|run| run[index].estimate).collect();
+        estimates.sort_by_key(|estimate| estimate.as_u64());
+        let median = estimates[estimates.len() / 2];
+        assert!(
+            median >= check.at_least,
+            "Step {} median estimate {} should be at least {} (estimates {:?})",
+            check.step,
+            median,
+            check.at_least,
+            estimates
+        );
+    }
+
+    Ok(())
+}
+
+/// Runs the ramp-up plan under cellular conditions with netem seeded by `seed`.
+fn cellular_run(seed: u64) -> Result<Vec<Checked>, RtcError> {
     let mut plan = RAMP_UP_SINGLE.to_vec();
     plan[0] = Step::Conditions {
         description: "Cellular conditions",
-        config: NetemConfig::cellular().seed(42),
+        config: NetemConfig::cellular().seed(seed),
     };
     // Burst loss and jitter make ramp-up sensitive to feedback timing.
     // Allow time to reach the mid layer with quantized TWCC receive times.
@@ -94,9 +133,7 @@ pub fn bwe_cellular() -> Result<(), RtcError> {
 
     let mut ctx = BweTestContext::new(&mut l, &mut r);
 
-    ctx.run_plan(&mut l, &mut r, &plan)?;
-
-    Ok(())
+    ctx.run_plan_recording(&mut l, &mut r, &plan)
 }
 
 #[test]
