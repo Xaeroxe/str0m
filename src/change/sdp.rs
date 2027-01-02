@@ -1429,6 +1429,8 @@ fn update_media(
 
         let midrid = MidRid(mid, None);
         streams.expect_stream_rx(i.ssrc, repair_ssrc, midrid, suppress_nack);
+        // A stream the description names again takes its repair stream and NACK from it too.
+        streams.describe_stream_rx(i.ssrc, repair_ssrc, suppress_nack);
     }
 
     for (_, ssrc) in superseded {

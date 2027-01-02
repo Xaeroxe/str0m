@@ -1,6 +1,7 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use str0m::change::SdpOffer;
 use str0m::media::{Direction, MediaKind, Mid, Pt, Rid};
 use str0m::rtp::rtcp::Rtcp;
 use str0m::rtp::{RawPacket, RtpWrite, Ssrc};
@@ -290,6 +291,72 @@ fn a_stream_taken_over_loses_the_repair_stream_its_description_drops() -> Result
     assert!(received_on(&r, second, 200));
     assert_eq!(r.direct_api().stream_rx(&second).unwrap().rtx(), None);
     assert!(!nacked(&r, second));
+    Ok(())
+}
+
+/// Renegotiates as `rename` does, keeping the sender's SSRC, with its offer describing the repair
+/// stream `rtx` for it, or none, whatever the sender has.
+fn redescribe(l: &mut TestRtc, r: &mut TestRtc, mid: Mid, ssrc: Ssrc, rtx: Option<Ssrc>) {
+    negotiate(l, r, |change| {
+        change.set_direction(mid, Direction::Inactive)
+    });
+    let mut change = l.rtc.sdp_api();
+    change.set_direction(mid, Direction::SendOnly);
+    let (offer, pending) = change.apply().unwrap();
+    let sdp = offer.to_sdp_string();
+    let described = sdp
+        .lines()
+        .find_map(|line| line.strip_prefix("a=ssrc-group:FID "))
+        .and_then(|group| group.split(' ').nth(1))
+        .map(|repair| format!("a=ssrc:{repair} "));
+    let mut lines: Vec<String> = Vec::new();
+    for line in sdp.lines() {
+        let repairs = described
+            .as_ref()
+            .is_some_and(|d| line.starts_with(d.as_str()));
+        if line.starts_with("a=ssrc-group:FID ") || repairs {
+            continue;
+        }
+        lines.push(line.to_string());
+        let main = format!("a=ssrc:{ssrc} ");
+        if let (Some(rtx), Some(rest)) = (rtx, line.strip_prefix(main.as_str())) {
+            if rest.starts_with("cname:") {
+                lines.push(format!("a=ssrc-group:FID {ssrc} {rtx}"));
+            }
+            lines.push(format!("a=ssrc:{rtx} {rest}"));
+        }
+    }
+    let offer = SdpOffer::from_sdp_string(&(lines.join("\r\n") + "\r\n")).unwrap();
+    let answer = r.rtc.sdp_api().accept_offer(offer).unwrap();
+    l.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+}
+
+#[test]
+fn an_unchanged_ssrc_gains_the_repair_stream_its_description_adds() -> Result<(), RtcError> {
+    let first: Ssrc = 1000.into();
+    let (mut l, mut r, mid, pt) = negotiated(first, None)?;
+    send_frame(&mut l, &mut r, mid, None, pt, 100)?;
+    redescribe(&mut l, &mut r, mid, first, repair(first));
+    send_with_a_gap(&mut l, &mut r, mid, pt, 200)?;
+    assert!(received_on(&r, first, 200));
+    assert_eq!(
+        r.direct_api().stream_rx(&first).unwrap().rtx(),
+        repair(first)
+    );
+    assert!(nacked(&r, first));
+    Ok(())
+}
+
+#[test]
+fn an_unchanged_ssrc_loses_the_repair_stream_its_description_drops() -> Result<(), RtcError> {
+    let first: Ssrc = 1000.into();
+    let (mut l, mut r, mid, pt) = negotiated(first, repair(first))?;
+    send_frame(&mut l, &mut r, mid, None, pt, 100)?;
+    redescribe(&mut l, &mut r, mid, first, None);
+    send_with_a_gap(&mut l, &mut r, mid, pt, 200)?;
+    assert!(received_on(&r, first, 200));
+    assert_eq!(r.direct_api().stream_rx(&first).unwrap().rtx(), None);
+    assert!(!nacked(&r, first));
     Ok(())
 }
 

@@ -15,6 +15,7 @@
   * Wait at least 20 ms between resends of one packet, however short the measured RTT
   * Count each resend toward `rtx_ratio_cap` as it is sent, rather than every 50 ms
   * Keep received sequence numbers for at most 64 SSRCs no receive stream holds
+  * Give a receive stream the repair SSRC and NACK its latest description names, also when its SSRC is unchanged
 
 # 0.25.0
 

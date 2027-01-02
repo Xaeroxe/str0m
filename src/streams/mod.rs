@@ -791,11 +791,29 @@ impl Streams {
             return;
         };
         stream.switch_ssrc(ssrc_to);
-        stream.set_rtx(rtx);
-        stream.suppress_nack(suppress_nack);
         self.streams_rx.insert(ssrc_to, stream);
         self.rx_lookup
             .retain(|k, l| *k != ssrc_from && l.main != ssrc_from);
+        self.describe_stream_rx(ssrc_to, rtx, suppress_nack);
+    }
+
+    /// Gives the receive stream of `ssrc` the repair stream and NACK the peer's description gives
+    /// it, and forgets the repair SSRC it had when that is no longer it.
+    pub(crate) fn describe_stream_rx(
+        &mut self,
+        ssrc: Ssrc,
+        rtx: Option<Ssrc>,
+        suppress_nack: bool,
+    ) {
+        let Some(stream) = self.streams_rx.get_mut(&ssrc) else {
+            return;
+        };
+        let previous = stream.rtx();
+        stream.set_rtx(rtx);
+        stream.suppress_nack(suppress_nack);
+        if let Some(previous) = previous.filter(|previous| Some(*previous) != rtx) {
+            self.rx_lookup.remove(&previous);
+        }
     }
 
     fn change_stream_rx_rtx(&mut self, rtx_from: Ssrc, rtx_to: Ssrc) {
@@ -842,5 +860,26 @@ impl fmt::Debug for RtpPacket {
             .field("nackable", &self.nackable)
             .field("timestamp", &self.timestamp)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_ssrc_the_description_drops_is_no_longer_looked_up() {
+        let now = Instant::now();
+        let mut streams = Streams::new(false, 1200, Duration::from_millis(1500));
+        let (main, repair): (Ssrc, Ssrc) = (1000.into(), 1001.into());
+        let midrid = MidRid("vid".into(), None);
+        streams.expect_stream_rx(main, Some(repair), midrid, false);
+        assert_eq!(
+            streams.mid_ssrc_rx_by_ssrc_or_rtx(now, repair),
+            Some((midrid.mid(), main))
+        );
+
+        streams.describe_stream_rx(main, None, true);
+        assert_eq!(streams.mid_ssrc_rx_by_ssrc_or_rtx(now, repair), None);
     }
 }
