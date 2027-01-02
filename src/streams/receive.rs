@@ -199,6 +199,11 @@ impl StreamRx {
         self.rtx
     }
 
+    /// The SSRC this stream moved from, whose stray packets are dropped rather than moving it back.
+    pub(crate) fn previous_ssrc(&self) -> Option<Ssrc> {
+        self.previous_ssrc
+    }
+
     /// Mid for this stream.
     ///
     /// In SDP this corresponds to m-line and "Media".

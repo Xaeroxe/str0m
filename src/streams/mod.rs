@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self};
 use std::sync::Arc;
 use std::time::Duration;
@@ -575,6 +575,15 @@ impl Streams {
         for stream in self.streams_rx.values_mut() {
             stream.handle_rtcp(now, RtcpFb::DlrrItem(dlrr));
         }
+    }
+
+    /// The SSRCs the receive streams hold, as main, repair, or previous SSRC.
+    pub(crate) fn held_rx_ssrcs(&self) -> HashSet<Ssrc> {
+        self.streams_rx
+            .values()
+            .flat_map(|s| [Some(s.ssrc()), s.rtx(), s.previous_ssrc()])
+            .flatten()
+            .collect()
     }
 
     pub(crate) fn streams_rx(&mut self) -> impl Iterator<Item = &mut StreamRx> {

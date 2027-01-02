@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -95,7 +95,7 @@ pub(crate) struct Session {
     twcc: u64,
     twcc_rx_register: TwccRecvRegister,
     twcc_tx_register: TwccSendRegister,
-    max_rx_seq_lookup: HashMap<Ssrc, SeqNoWindow>,
+    max_rx_seq_lookup: RxSeqHistory,
 
     bwe: Option<Bwe>,
     bwe_last_event: Option<(Bitrate, bool)>,
@@ -201,7 +201,7 @@ impl Session {
             twcc: 0,
             twcc_rx_register: TwccRecvRegister::new(100),
             twcc_tx_register: TwccSendRegister::new(1000),
-            max_rx_seq_lookup: HashMap::new(),
+            max_rx_seq_lookup: RxSeqHistory::default(),
             bwe,
             bwe_last_event: None,
             enable_twcc_feedback: false,
@@ -613,6 +613,11 @@ impl Session {
         }
     }
 
+    #[cfg(feature = "_internal_test_exports")]
+    pub(crate) fn rx_seq_history_len(&self) -> usize {
+        self.max_rx_seq_lookup.windows.len()
+    }
+
     pub(crate) fn handle_rtp(&mut self, now: Instant, mut header: RtpHeader, buf: &[u8]) {
         // Rewrite absolute-send-time (if present) to be relative to now.
         header.ext_vals.update_absolute_send_time(now);
@@ -658,9 +663,9 @@ impl Session {
         // RTX padding may use the main payload type, so an associated RTX SSRC takes precedence.
         let repair_ssrc = stream.as_ref().and_then(|s| s.rtx());
         let is_repair = repair_ssrc == Some(header.ssrc) || (!is_red && pt != header.payload_type);
-        let history = self.max_rx_seq_lookup.get(&header.ssrc);
+        let history = self.max_rx_seq_lookup.get(header.ssrc);
         let mut seq_no = if let Some(stream) = &mut stream {
-            let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
+            let max_seq_lookup = self.max_rx_seq_lookup.max_seq_lookup();
             stream.extend_seq(&header, is_repair, max_seq_lookup)
         } else {
             let max_seq = history.map(|s| s.max_seq());
@@ -742,7 +747,13 @@ impl Session {
 
         // Store largest seen seq_no for the SSRC. This is used in case we get SSRC changes
         // like A -> B -> A. When we go back to A, we must keep the ROC.
-        update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+        if self.max_rx_seq_lookup.update(header.ssrc, seq_no) {
+            // A new SSRC may take the history past its bound. Which SSRCs are held is read from
+            // the streams, so the stream is looked up again afterwards.
+            let held = self.streams.held_rx_ssrcs();
+            self.max_rx_seq_lookup.forget_unheld(&held);
+            stream = mapped.and_then(|(_, ssrc)| self.streams.stream_rx(&ssrc));
+        }
 
         let Some(stream) = stream else {
             return;
@@ -775,15 +786,16 @@ impl Session {
             // Rewrite the header, and strip the resent seq_no prefix from the body.
             let data = stream.un_rtx(&mut header, data, pt);
 
-            let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
+            let max_seq_lookup = self.max_rx_seq_lookup.max_seq_lookup();
 
             // Header has changed, which means we extend a new seq_no. This time
             // without is_repair since this is the wrapped resend. This is the
             // extended number of the main stream.
             seq_no = stream.extend_seq(&header, false, max_seq_lookup);
 
-            // header.ssrc is changed by un_rtx() above to be main SSRC.
-            update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+            // header.ssrc is changed by un_rtx() above to be main SSRC, which the stream holds,
+            // so it never counts toward the history's bound.
+            let _ = self.max_rx_seq_lookup.update(header.ssrc, seq_no);
 
             // Now update the "main" register with the repaired packet info.
             let receipt = stream.update_register(now, &header, clock_rate, false, seq_no);
@@ -1574,7 +1586,7 @@ impl Session {
             self.streams.reset_buffers_tx(mid);
         }
 
-        let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
+        let max_seq_lookup = self.max_rx_seq_lookup.max_seq_lookup();
         if old_dir.is_receiving() && !direction.is_receiving() {
             self.streams.reset_buffers_rx(mid, max_seq_lookup);
         }
@@ -1660,14 +1672,80 @@ fn un_red<'a>(header: &mut RtpHeader, data: &'a [u8], pt: Pt) -> Option<UnRed<'a
     })
 }
 
-fn make_max_seq_lookup(map: &HashMap<Ssrc, SeqNoWindow>) -> impl Fn(Ssrc) -> Option<SeqNo> + '_ {
-    |ssrc| map.get(&ssrc).map(|s| s.max_seq())
+/// How many SSRCs no receive stream holds keep their history.
+const MAX_RX_SEQ_HISTORY: usize = 64;
+
+/// The packet numbers received on each SSRC an authenticated packet arrived on, so a source that
+/// moves A -> B -> A keeps A's rollover counter.
+///
+/// An SSRC a receive stream holds (as its main, repair or previous SSRC) is always kept, and those
+/// are bounded by the streams. Of the others, `MAX_RX_SEQ_HISTORY` are kept, and the one updated
+/// longest ago is forgotten to make room for a new one; a source returning to a forgotten SSRC
+/// starts its rollover counter again, as a new one would.
+#[derive(Debug, Default)]
+struct RxSeqHistory {
+    windows: HashMap<Ssrc, RxSeqEntry>,
+    /// Counts updates, to order entries by when each was last updated without a clock.
+    updates: u64,
 }
 
-fn update_max_seq(map: &mut HashMap<Ssrc, SeqNoWindow>, ssrc: Ssrc, seq_no: SeqNo) {
-    map.entry(ssrc)
-        .and_modify(|window| window.update(seq_no))
-        .or_insert_with(|| SeqNoWindow::new(seq_no));
+#[derive(Debug)]
+struct RxSeqEntry {
+    window: SeqNoWindow,
+    updated: u64,
+}
+
+impl RxSeqHistory {
+    fn get(&self, ssrc: Ssrc) -> Option<&SeqNoWindow> {
+        self.windows.get(&ssrc).map(|entry| &entry.window)
+    }
+
+    fn max_seq_lookup(&self) -> impl Fn(Ssrc) -> Option<SeqNo> + '_ {
+        |ssrc| self.get(ssrc).map(|window| window.max_seq())
+    }
+
+    /// Records `seq_no` as received on `ssrc`, and says whether `ssrc` is new, in which case
+    /// the caller runs `forget_unheld`.
+    #[must_use]
+    fn update(&mut self, ssrc: Ssrc, seq_no: SeqNo) -> bool {
+        self.updates += 1;
+        let updated = self.updates;
+        match self.windows.entry(ssrc) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let entry = entry.get_mut();
+                entry.window.update(seq_no);
+                entry.updated = updated;
+                false
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(RxSeqEntry {
+                    window: SeqNoWindow::new(seq_no),
+                    updated,
+                });
+                true
+            }
+        }
+    }
+
+    /// Forgets the SSRCs outside `held` updated longest ago, until `MAX_RX_SEQ_HISTORY` remain.
+    fn forget_unheld(&mut self, held: &HashSet<Ssrc>) {
+        loop {
+            let unheld = self.windows.iter().filter(|(ssrc, _)| !held.contains(ssrc));
+            let (count, oldest) = unheld.fold((0, None), |(count, oldest), (ssrc, entry)| {
+                let older = oldest.is_none_or(|(_, updated)| entry.updated < updated);
+                let oldest = if older {
+                    Some((*ssrc, entry.updated))
+                } else {
+                    oldest
+                };
+                (count + 1, oldest)
+            });
+            let Some((oldest, _)) = oldest.filter(|_| count > MAX_RX_SEQ_HISTORY) else {
+                return;
+            };
+            self.windows.remove(&oldest);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1805,6 +1883,30 @@ mod tests {
         assert!(!readiness.wants_timeout());
         assert!(matches!(session.poll_event(), Some(Event::RawPacket(_))));
         assert_eq!(session.poll_timeout(), before);
+    }
+
+    #[test]
+    fn rx_seq_history_forgets_the_unheld_ssrc_updated_longest_ago() {
+        let held: HashSet<Ssrc> = [1.into()].into();
+        let mut history = RxSeqHistory::default();
+        let mut receive = |ssrc: u32| {
+            if history.update(ssrc.into(), 10.into()) {
+                history.forget_unheld(&held);
+            }
+        };
+        let full = 2 + MAX_RX_SEQ_HISTORY as u32;
+        for ssrc in 1..full {
+            receive(ssrc);
+        }
+        // 2 was the first unheld SSRC, but is now the latest updated.
+        receive(2);
+        receive(full);
+        let kept = |ssrc: u32| history.get(ssrc.into()).is_some();
+        assert!(kept(1), "a held SSRC is kept");
+        assert!(kept(2));
+        assert!(!kept(3));
+        assert!(kept(full));
+        assert_eq!(history.windows.len(), 1 + MAX_RX_SEQ_HISTORY);
     }
 
     #[test]

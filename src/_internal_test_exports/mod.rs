@@ -31,6 +31,11 @@ impl Rtc {
         self.ice.local_credentials().clone()
     }
 
+    /// UNSTABLE: not public API! How many SSRCs the session keeps received packet numbers for.
+    pub fn _rx_seq_history_len(&self) -> usize {
+        self.session.rx_seq_history_len()
+    }
+
     /// Install known keys to exercise individual SRTP profiles in integration tests.
     pub fn _set_srtp_keys(&mut self, mat: KeyingMaterial, profile: SrtpProfile, active: bool) {
         self.session

@@ -187,6 +187,120 @@ fn main_discovery_preserves_rtx_rollover_and_replay_protection() {
     assert_eq!(received, [(39, true), (40, true), (41, true), (42, true)]);
 }
 
+#[test]
+fn padding_on_many_ssrcs_keeps_a_bounded_history() {
+    let (mut receiver, mut srtp, mid) = receiver(true, SrtpProfile::AEAD_AES_128_GCM);
+    for i in 0..1000 {
+        let mut padding = header(mid, true, 100, i as u16);
+        padding.ssrc = (1_000_000 + i).into();
+        let packet = protect(&receiver, &mut srtp, padding, 100, &[0, 0, 0, 4]);
+        inject(&mut receiver, &packet);
+    }
+    drain(&mut receiver);
+    assert_eq!(
+        raw_receipts(&receiver),
+        1000,
+        "every padding packet is received"
+    );
+    assert_eq!(receiver._rx_seq_history_len(), 64);
+}
+
+#[test]
+fn a_source_returning_to_an_ssrc_keeps_its_rollover_counter() {
+    let (mut receiver, mut srtp, mid) = returned_to_ssrc_after(63);
+    let packet = protect(
+        &receiver,
+        &mut srtp,
+        main_header(mid, MAIN_SSRC, 1, 200),
+        65537,
+        VP8,
+    );
+    inject(&mut receiver, &packet);
+    drain(&mut receiver);
+    assert_eq!(
+        media_packets(&receiver, MAIN_SSRC),
+        [65534, 65535, 65536, 65537]
+    );
+}
+
+#[test]
+fn a_source_returning_after_more_ssrcs_than_are_kept_starts_again() {
+    let (mut receiver, mut srtp, mid) = returned_to_ssrc_after(64);
+    // The forgotten SSRC's rollover counter starts again at 0, so a packet numbered past the
+    // wrap does not decrypt, and one numbered without it does.
+    let wrapped = protect(
+        &receiver,
+        &mut srtp,
+        main_header(mid, MAIN_SSRC, 1, 200),
+        65537,
+        VP8,
+    );
+    inject(&mut receiver, &wrapped);
+    let afresh = protect(
+        &receiver,
+        &mut srtp,
+        main_header(mid, MAIN_SSRC, 2, 201),
+        2,
+        VP8,
+    );
+    inject(&mut receiver, &afresh);
+    drain(&mut receiver);
+    assert_eq!(
+        media_packets(&receiver, MAIN_SSRC),
+        [65534, 65535, 65536, 2]
+    );
+}
+
+const VP8: &[u8] = &[0x10, 1, 2, 3];
+
+/// A source sends past a rollover on `MAIN_SSRC` and moves to two other SSRCs; then padding
+/// arrives on `others` SSRCs of another layer, which no stream holds.
+fn returned_to_ssrc_after(others: u32) -> (TestRtc, TestSrtp, Mid) {
+    let (mut receiver, mut srtp, mid) = receiver(true, SrtpProfile::AEAD_AES_128_GCM);
+    for (twcc, index) in (65534..=65536_u64).enumerate() {
+        let header = main_header(mid, MAIN_SSRC, index as u16, twcc as u16);
+        let packet = protect(&receiver, &mut srtp, header, index, VP8);
+        inject(&mut receiver, &packet);
+        // A stream moving to another SSRC drops what it had not handed out.
+        drain(&mut receiver);
+    }
+    // Moving on twice leaves MAIN_SSRC neither the stream's SSRC nor its previous one.
+    for (twcc, ssrc) in [(10, 5_000_001), (11, 5_000_002)] {
+        let header = main_header(mid, ssrc, 10, twcc);
+        let packet = protect(&receiver, &mut srtp, header, 10, VP8);
+        inject(&mut receiver, &packet);
+        drain(&mut receiver);
+    }
+    // Padding of layer "l", which has no main stream, is held by none.
+    for i in 0..others {
+        let mut padding = header(mid, true, 100, 20 + i as u16);
+        padding.ssrc = (1_000_000 + i).into();
+        padding.ext_vals.rid_repair = Some("l".into());
+        let packet = protect(&receiver, &mut srtp, padding, 100, &[0, 0, 0, 4]);
+        inject(&mut receiver, &packet);
+    }
+    drain(&mut receiver);
+    (receiver, srtp, mid)
+}
+
+fn main_header(mid: Mid, ssrc: u32, seq: u16, twcc: u16) -> RtpHeader {
+    let mut header = header(mid, false, seq, twcc);
+    header.ssrc = ssrc.into();
+    header
+}
+
+/// The extended sequence numbers of the media packets received on `ssrc`.
+fn media_packets(receiver: &TestRtc, ssrc: u32) -> Vec<u64> {
+    receiver
+        .events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            Event::RtpPacket(packet) if packet.header.ssrc == ssrc.into() => Some(*packet.seq_no),
+            _ => None,
+        })
+        .collect()
+}
+
 fn receiver(rtp_mode: bool, profile: SrtpProfile) -> (TestRtc, TestSrtp, Mid) {
     init_log();
     init_crypto_default();
