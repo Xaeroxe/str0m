@@ -41,14 +41,6 @@ pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(3);
 
 pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
 
-/// The least time between two resends of one packet, however short the measured round trip.
-///
-/// libwebrtc's receiver (M157) asks again for a missing packet only once a round trip has passed
-/// since it last asked (`NackRequester`, modules/video_coding/nack_requester.cc:244), and looks
-/// for packets to ask again for every 20 ms (`kUpdateInterval`, nack_requester.h:44); str0m's
-/// own receiver waits longer still. Neither asks for one packet twice sooner than this.
-const NACK_RETRY_FLOOR: Duration = Duration::from_millis(20);
-
 /// How often the byte histories behind `rtx_ratio_cap` drop what has left their window.
 const RTX_HISTORY_PURGE_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -1080,11 +1072,7 @@ impl StreamTx {
         let seq_no = self.rtx_cache.last_cached_seq_no()?;
         let iter = entries.flat_map(|n| n.into_iter(seq_no));
 
-        let window = self
-            .stats
-            .rtt()
-            .unwrap_or(DEFAULT_RTT)
-            .max(NACK_RETRY_FLOOR);
+        let window = self.stats.rtt().unwrap_or(DEFAULT_RTT);
 
         // Schedule all resends. They will be handled on next poll_packet
         for seq_no in iter {
@@ -1621,17 +1609,7 @@ mod test {
                 );
                 assert!(stream.stats.rtt().is_some());
             }
-            // A round trip shorter than the floor waits the floor. A report measures a round
-            // trip to 1/65536 s, so one of 20 ms can measure just under the floor.
-            let rtt = match measured_rtt {
-                None => DEFAULT_RTT,
-                Some(measured) if measured < NACK_RETRY_FLOOR => NACK_RETRY_FLOOR,
-                Some(_) => stream
-                    .stats
-                    .rtt()
-                    .expect("a measured round trip")
-                    .max(NACK_RETRY_FLOOR),
-            };
+            let rtt = stream.stats.rtt().unwrap_or(DEFAULT_RTT);
             let mut buf = vec![];
             for i in 0..10_u64 {
                 let write = RtpWrite::new(pt, i.into(), 0, start, vec![0_u8; 1000]).nackable(true);
@@ -1665,7 +1643,7 @@ mod test {
             nack(stream, sent + rtt);
             assert_eq!(stream.resends.len(), 1, "resent again after a round trip");
             assert!(stream.poll_packet_resend(sent + rtt).is_some());
-            nack(stream, sent + rtt + Duration::from_millis(1));
+            nack(stream, sent + rtt + rtt / 2);
             assert!(
                 stream.resends.is_empty(),
                 "each resend restarts the RTT wait"
@@ -1674,7 +1652,7 @@ mod test {
             // An overlapping entry must queue another packet once without requeueing 3.
             stream.handle_nack(
                 [NackEntry { pid: 3, blp: 1 }, NackEntry { pid: 4, blp: 0 }].into_iter(),
-                sent + rtt + Duration::from_millis(1),
+                sent + rtt + rtt / 2,
             );
             assert_eq!(stream.resends.len(), 1);
             assert_eq!(stream.resends[0].seq_no, 4.into());
@@ -1762,6 +1740,44 @@ mod test {
         assert_eq!(stream.resends.len(), 100);
         assert_eq!(resends_sent(stream, start), 18);
         assert!(stream.resends.is_empty());
+    }
+
+    #[test]
+    fn the_cap_bounds_resends_when_the_round_trip_is_about_zero() {
+        let start = Instant::now();
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream = video_stream(&mut streams, 100, Some(0.15));
+        send_packets(stream, 0..100, start);
+        // The peer's report gives the round trip the resend window is made from; this one claims
+        // none at all, so every NACK may resend every packet again.
+        stream.stats.update_with_rr(
+            start,
+            99.into(),
+            crate::rtp_::ReceptionReport {
+                ssrc: 42.into(),
+                fraction_lost: 0,
+                packets_lost: 0,
+                max_seq: 99,
+                jitter: 0,
+                last_sr_time: ((start - Duration::from_secs(1))
+                    .to_system_time()
+                    .as_ntp_64()
+                    >> 16) as u32,
+                last_sr_delay: 65_536,
+            },
+        );
+        assert!(stream.stats.rtt().expect("a measured round trip") < Duration::from_millis(1));
+
+        // A NACK of every packet each millisecond for most of a second resends no more than
+        // the 18 of `each_resend_counts_toward_the_cap_before_the_next`.
+        let resent: usize = (0..900)
+            .map(|ms| {
+                let at = start + Duration::from_millis(ms);
+                stream.handle_nack(nack_of(0..100).into_iter(), at);
+                resends_sent(stream, at)
+            })
+            .sum();
+        assert_eq!(resent, 18);
     }
 
     #[test]
