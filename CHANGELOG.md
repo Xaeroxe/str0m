@@ -12,6 +12,8 @@
   * Limit TWCC feedback reports to 65535 packets #1151
   * Resend a NACKed packet at most once per round trip #1134
   * Speed up NACK processing for large retransmission queues #1195
+  * Wait at least 20 ms between resends of one packet, however short the measured RTT
+  * Count each resend toward `rtx_ratio_cap` as it is sent, rather than every 50 ms
 
 # 0.25.0
 

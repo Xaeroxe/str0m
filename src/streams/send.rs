@@ -41,6 +41,17 @@ pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(3);
 
 pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
 
+/// The least time between two resends of one packet, however short the measured round trip.
+///
+/// libwebrtc's receiver (M157) asks again for a missing packet only once a round trip has passed
+/// since it last asked (`NackRequester`, modules/video_coding/nack_requester.cc:244), and looks
+/// for packets to ask again for every 20 ms (`kUpdateInterval`, nack_requester.h:44); str0m's
+/// own receiver waits longer still. Neither asks for one packet twice sooner than this.
+const NACK_RETRY_FLOOR: Duration = Duration::from_millis(20);
+
+/// How often the byte histories behind `rtx_ratio_cap` drop what has left their window.
+const RTX_HISTORY_PURGE_INTERVAL: Duration = Duration::from_millis(50);
+
 /// A recently sampled view of an outgoing stream's send queue.
 ///
 /// str0m refreshes this information as part of its regular pacer and bandwidth-estimation
@@ -167,8 +178,8 @@ pub struct StreamTx {
     /// Stats are use to calculate the rtx ratio also when statistics events are disabled.
     stats: StreamTxStats,
 
-    // downsampled rtx ratio (value, last calculation)
-    rtx_ratio: (f32, Instant),
+    /// When the byte histories behind `rtx_ratio_cap` last dropped what left their window.
+    rtx_history_purged: Instant,
 
     // The _main_ PT to use for padding. This is main PT, since the poll_packet() loop
     // figures out the param.resend() RTX PT using main.
@@ -391,7 +402,7 @@ impl StreamTx {
             pending_request_keyframe: None,
             pending_request_remb: None,
             stats: StreamTxStats::new(enable_stats),
-            rtx_ratio: (0.0, already_happened()),
+            rtx_history_purged: already_happened(),
             pt_for_padding: None,
             remote_acked_ssrc: false,
             remote_acked_rtx_ssrc: false,
@@ -830,45 +841,34 @@ impl StreamTx {
         })
     }
 
-    fn rtx_ratio_downsampled(&mut self, now: Instant) -> f32 {
-        assert!(
-            self.stats.bytes_transmitted.is_some(),
-            "rtx_ratio_cap must be enabled"
-        );
-        assert!(
-            self.stats.bytes_retransmitted.is_some(),
-            "rtx_ratio_cap must be enabled"
-        );
+    /// The share of the last second's bytes that were resends.
+    ///
+    /// Both sums grow as each packet is sent, so every resend is judged with the ones before it
+    /// counted, however many go out at one instant; only dropping what has left the window is
+    /// done at most every `RTX_HISTORY_PURGE_INTERVAL`.
+    fn rtx_ratio(&mut self, now: Instant) -> f32 {
+        let (Some(transmitted), Some(retransmitted)) = (
+            self.stats.bytes_transmitted.as_mut(),
+            self.stats.bytes_retransmitted.as_mut(),
+        ) else {
+            panic!("rtx_ratio_cap must be enabled");
+        };
 
-        let (value, ts) = self.rtx_ratio;
-        if now - ts < Duration::from_millis(50) {
-            // not worth re-evaluating, return the old value
-            return value;
+        if now.saturating_duration_since(self.rtx_history_purged) >= RTX_HISTORY_PURGE_INTERVAL {
+            transmitted.purge_old(now);
+            retransmitted.purge_old(now);
+            self.rtx_history_purged = now;
         }
 
-        // bytes stats refer to the last second by default
-        self.stats
-            .bytes_transmitted
-            .as_mut()
-            .unwrap()
-            .purge_old(now);
-        self.stats
-            .bytes_retransmitted
-            .as_mut()
-            .unwrap()
-            .purge_old(now);
-
-        let bytes_transmitted = self.stats.bytes_transmitted.as_mut().unwrap().sum();
-        let bytes_retransmitted = self.stats.bytes_retransmitted.as_mut().unwrap().sum();
+        let bytes_transmitted = transmitted.sum();
+        let bytes_retransmitted = retransmitted.sum();
         let ratio = bytes_retransmitted as f32 / (bytes_retransmitted + bytes_transmitted) as f32;
-        let ratio = if ratio.is_finite() { ratio } else { 0_f32 };
-        self.rtx_ratio = (ratio, now);
-        ratio
+        if ratio.is_finite() { ratio } else { 0_f32 }
     }
 
     fn poll_packet_resend(&mut self, now: Instant) -> Option<NextPacket<'_>> {
         if let Some(ratio_cap) = self.rtx_ratio_cap {
-            let ratio = self.rtx_ratio_downsampled(now);
+            let ratio = self.rtx_ratio(now);
 
             // If we hit the cap, stop doing resends by clearing those we have queued.
             if ratio > ratio_cap {
@@ -1080,7 +1080,11 @@ impl StreamTx {
         let seq_no = self.rtx_cache.last_cached_seq_no()?;
         let iter = entries.flat_map(|n| n.into_iter(seq_no));
 
-        let window = self.stats.rtt().unwrap_or(DEFAULT_RTT);
+        let window = self
+            .stats
+            .rtt()
+            .unwrap_or(DEFAULT_RTT)
+            .max(NACK_RETRY_FLOOR);
 
         // Schedule all resends. They will be handled on next poll_packet
         for seq_no in iter {
@@ -1097,6 +1101,10 @@ impl StreamTx {
                 continue;
             }
 
+            // Each sequence number is queued at most once, and only while it is cached. Queued
+            // resends go out before any regular packet, so nothing joins the cache while the
+            // queue holds anything: the queue never holds more than the cache does, however
+            // many packets a NACK names.
             let resend = Resend {
                 seq_no,
                 queued_at: now,
@@ -1394,7 +1402,7 @@ impl StreamTx {
         // Reset all statistics - preserve whether stats tracking is enabled
         let stats_enabled = self.stats.bytes_transmitted.is_some();
         self.stats = StreamTxStats::new(stats_enabled);
-        self.rtx_ratio = (0.0, already_happened());
+        self.rtx_history_purged = already_happened();
         self.remote_acked_ssrc = false;
 
         // Clear all buffers
@@ -1576,6 +1584,7 @@ mod test {
     fn repeated_nacks_resend_a_packet_once_per_round_trip() {
         for measured_rtt in [
             None,
+            Some(Duration::from_millis(1)),
             Some(Duration::from_millis(20)),
             Some(Duration::from_millis(250)),
         ] {
@@ -1612,7 +1621,17 @@ mod test {
                 );
                 assert!(stream.stats.rtt().is_some());
             }
-            let rtt = stream.stats.rtt().unwrap_or(DEFAULT_RTT);
+            // A round trip shorter than the floor waits the floor. A report measures a round
+            // trip to 1/65536 s, so one of 20 ms can measure just under the floor.
+            let rtt = match measured_rtt {
+                None => DEFAULT_RTT,
+                Some(measured) if measured < NACK_RETRY_FLOOR => NACK_RETRY_FLOOR,
+                Some(_) => stream
+                    .stats
+                    .rtt()
+                    .expect("a measured round trip")
+                    .max(NACK_RETRY_FLOOR),
+            };
             let mut buf = vec![];
             for i in 0..10_u64 {
                 let write = RtpWrite::new(pt, i.into(), 0, start, vec![0_u8; 1000]).nackable(true);
@@ -1660,6 +1679,107 @@ mod test {
             assert_eq!(stream.resends.len(), 1);
             assert_eq!(stream.resends[0].seq_no, 4.into());
         }
+    }
+
+    /// Declares a video stream with RTX whose cache holds `cached` packets.
+    fn video_stream(
+        streams: &mut crate::streams::Streams,
+        cached: usize,
+        rtx_ratio_cap: Option<f32>,
+    ) -> &mut StreamTx {
+        let stream =
+            streams.declare_stream_tx(42.into(), Some(44.into()), MidRid("vid".into(), None));
+        stream.set_rtx_cache(cached, Duration::from_secs(3), rtx_ratio_cap);
+        stream
+    }
+
+    /// Sends packets `seq_nos` of 1000 bytes each at `at`.
+    fn send_packets(stream: &mut StreamTx, seq_nos: std::ops::Range<u64>, at: Instant) {
+        let codecs = CodecConfig::new_with_defaults();
+        let pt = codecs
+            .params()
+            .iter()
+            .find(|p| p.resend().is_some())
+            .expect("a default codec with RTX")
+            .pt();
+        let exts = ExtensionMap::standard();
+        let mut buf = vec![];
+        for seq_no in seq_nos {
+            let write = RtpWrite::new(pt, seq_no.into(), 0, at, vec![0_u8; 1000]).nackable(true);
+            stream.write_rtp(write);
+            stream.send_queue.handle_timeout(at);
+            stream
+                .poll_packet(at, &exts, None, codecs.params(), &mut buf)
+                .expect("a queued packet to send");
+        }
+    }
+
+    /// NACK entries naming every packet of `seq_nos`.
+    fn nack_of(seq_nos: std::ops::Range<u64>) -> Vec<NackEntry> {
+        seq_nos
+            .step_by(17)
+            .map(|pid| NackEntry {
+                pid: pid as u16,
+                blp: 0xffff,
+            })
+            .collect()
+    }
+
+    /// Polls resends at `at` until there are none, counting them.
+    fn resends_sent(stream: &mut StreamTx, at: Instant) -> usize {
+        std::iter::from_fn(|| stream.poll_packet_resend(at).map(|_| ())).count()
+    }
+
+    #[test]
+    fn resends_queued_never_outnumber_the_cache() {
+        let start = Instant::now();
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream = video_stream(&mut streams, 100, None);
+        send_packets(stream, 0..150, start);
+
+        stream.handle_nack(nack_of(0..150).into_iter(), start);
+        assert_eq!(stream.resends.len(), 100, "only what the cache holds");
+        stream.handle_nack(nack_of(0..150).into_iter(), start);
+        assert_eq!(
+            stream.resends.len(),
+            100,
+            "a repeated NACK queues nothing more"
+        );
+        assert_eq!(resends_sent(stream, start), 100);
+    }
+
+    #[test]
+    fn each_resend_counts_toward_the_cap_before_the_next() {
+        let start = Instant::now();
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream = video_stream(&mut streams, 100, Some(0.15));
+        send_packets(stream, 0..100, start);
+
+        // 17 resends of 1000 bytes against 100 sent are a share of 0.145, under the cap, so an
+        // 18th goes; after it the share is 0.153, and the rest are dropped, though every one of
+        // them is asked for at the same instant.
+        stream.handle_nack(nack_of(0..100).into_iter(), start);
+        assert_eq!(stream.resends.len(), 100);
+        assert_eq!(resends_sent(stream, start), 18);
+        assert!(stream.resends.is_empty());
+    }
+
+    #[test]
+    fn the_cap_counts_only_the_last_second() {
+        let start = Instant::now();
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        let stream = video_stream(&mut streams, 200, Some(0.15));
+        send_packets(stream, 0..100, start);
+        stream.handle_nack(nack_of(90..100).into_iter(), start);
+        assert_eq!(resends_sent(stream, start), 10, "a share of 0.09");
+
+        // A second later those have left the window: 10 new packets allow 2 resends, where
+        // counted with the 100 before them they would have allowed all 10.
+        let later = start + Duration::from_millis(1100);
+        send_packets(stream, 100..110, later);
+        stream.handle_nack(nack_of(100..110).into_iter(), later);
+        assert_eq!(stream.resends.len(), 10);
+        assert_eq!(resends_sent(stream, later), 2);
     }
 
     #[test]
